@@ -1,0 +1,10 @@
+{
+  "kind": "module",
+  "description": "Run a shell command in the workspace root and return stdout, stderr and exit code. Executes with the local user's permissions.",
+  "inputs": {
+    "command": {
+      "description": "Shell command to execute from the workspace root, e.g. bun check.",
+      "required": true
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "create-tool",
+  "description": "Create a .space template or TypeScript tool and optionally assign it to an existing agent. Use this instead of the generic create tool for new tools."
+}

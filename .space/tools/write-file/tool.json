@@ -1,0 +1,14 @@
+{
+  "kind": "module",
+  "description": "Write a UTF-8 text file inside the workspace, creating parent directories. Refuses paths outside the workspace root.",
+  "inputs": {
+    "path": {
+      "description": "Workspace-relative path to write, e.g. src/acp/session.ts.",
+      "required": true
+    },
+    "content": {
+      "description": "Full file contents as plain text.",
+      "required": true
+    }
+  }
+}

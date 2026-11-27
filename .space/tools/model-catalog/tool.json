@@ -1,0 +1,14 @@
+{
+  "kind": "module",
+  "description": "Store and diff a snapshot of available provider/model IDs so the team can detect newly added or removed models over time.",
+  "inputs": {
+    "models-json": {
+      "description": "JSON result from environment-info, or any JSON object/array containing provider/model IDs. Required for sync.",
+      "required": false
+    },
+    "action": {
+      "description": "sync writes a new snapshot and returns the diff; read returns the last snapshot without writing. Defaults to sync.",
+      "required": false
+    }
+  }
+}

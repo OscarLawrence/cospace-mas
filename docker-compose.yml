@@ -1,0 +1,28 @@
+services:
+  dev:
+    build:
+      context: .
+      args:
+        DEV_UID: "${DEV_UID:-1000}"
+        DEV_GID: "${DEV_GID:-1000}"
+        EXTRA_HARNESSES: "${EXTRA_HARNESSES:-}"
+    init: true
+    command: ["sh", "-c", "bun install --frozen-lockfile && exec bun run start"]
+    environment:
+      MAS_HOST: 0.0.0.0
+      MAS_PORT: "3000"
+      MAS_TUI_IN_CONTAINER: "1"
+    ports:
+      - "127.0.0.1:${MAS_PORT:-3000}:3000"
+    stdin_open: true
+    tty: true
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - .:/workspace
+      - dev-node-modules:/workspace/node_modules
+      - dev-home:/home/dev
+
+volumes:
+  dev-home:
+  dev-node-modules:

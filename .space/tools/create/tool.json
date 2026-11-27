@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "create",
+  "description": "Create a new validated .space agent, skill, command, or tool without overwriting an existing definition. Create dependencies before referencing them."
+}

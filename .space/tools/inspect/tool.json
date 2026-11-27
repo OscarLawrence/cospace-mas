@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "inspect",
+  "description": "List the current .space agents, tools, skills, and commands, including their assignments. Reads from disk so recent creations are visible."
+}

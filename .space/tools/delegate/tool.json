@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "delegate",
+  "description": "Ask a specialist to perform a task in a separate session and return their response to the manager. Supply the specialist's agent ID and a self-contained task."
+}
