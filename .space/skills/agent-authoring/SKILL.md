@@ -20,7 +20,7 @@ Use when the user asks for a new agent, an agent redesign, or help splitting wor
    - Boundaries: what the agent must not do.
 4. Create the agent with `create` (kind `agent`), passing full frontmatter plus body. Never hand-write `.space/agents/*.md`.
 5. If the workflow should be requestable by name, create a `command` after the agent exists: frontmatter `description` and `agent: <id>`, body prompt with `$ARGUMENTS`.
-6. Verify with `inspect` and by reading the created file. Report the created paths and tell the user to `/reload`.
+6. Verify by reading the created draft file and return its path and validation results to the manager.
 
 ## Boundaries
 - One clear role per agent; no vague "helper" agents.

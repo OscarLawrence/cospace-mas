@@ -19,7 +19,7 @@ export const toolInputs = z.record(id, z.strictObject({
 	required: z.boolean().default(true),
 }));
 export const toolManifest = z.discriminatedUnion('kind', [
-	z.strictObject({ kind: z.literal('builtin'), description: text, handler: z.enum(['inspect', 'create', 'create-tool', 'delegate']) }),
+	z.strictObject({ kind: z.literal('builtin'), description: text, handler: z.enum(['inspect', 'create', 'create-tool', 'update-agent', 'assign-tool', 'delegate', 'model-access']) }),
 	z.strictObject({ kind: z.literal('template'), description: text, inputs: toolInputs, template: text }),
 	z.strictObject({ kind: z.literal('module'), description: text, inputs: toolInputs }),
 ]);
@@ -78,7 +78,10 @@ async function definitions<T>(
 		? entry.name.endsWith(suffix)
 		: entry.isDirectory() || entry.isSymbolicLink()));
 	return new Map(await Promise.all(relevant.sort((a, b) => a.name.localeCompare(b.name)).map(async (entry) => {
-		const key = id.parse(suffix ? entry.name.slice(0, -suffix.length) : entry.name);
+		const name = suffix ? entry.name.slice(0, -suffix.length) : entry.name;
+		const parsed = id.safeParse(name);
+		if (!parsed.success) throw new Error(`Invalid .space definition name at ${join(path, entry.name)}: ${parsed.error.message}`);
+		const key = parsed.data;
 		return [key, await load(key, join(path, entry.name))] as const;
 	})));
 }
@@ -89,9 +92,18 @@ export function requireDefinition<T>(definitions: Map<string, T>, key: string, k
 	return definition;
 }
 
-export async function loadSpace(cwd: string): Promise<Space | null> {
+export function isDelegationTool(tool: SpaceTool) {
+	return tool.kind === 'builtin' && tool.handler === 'delegate';
+}
+
+export function toolsForAgent(space: Space, agent: SpaceAgent) {
+	return [...new Set(agent.tools)]
+		.map((id) => requireDefinition(space.tools, id, 'tool'))
+		.filter((tool) => isDelegationTool(tool) === (agent.id === space.manager));
+}
+
+export async function loadSpace(cwd: string, root = join(resolve(cwd), '.space')): Promise<Space | null> {
 	cwd = resolve(cwd);
-	const root = join(cwd, '.space');
 	if (!await expectPath(root, 'directory', true)) return null;
 	const { manager } = await parseFile(join(root, 'space.yaml'), (input) => manifest.parse(Bun.YAML.parse(input)));
 	const [agents, commands, skills, tools] = await Promise.all([
@@ -106,23 +118,28 @@ export async function loadSpace(cwd: string): Promise<Space | null> {
 		definitions(join(root, 'tools'), '', async (id, directory) => {
 			await expectPath(directory, 'directory');
 			const tool = await parseFile(join(directory, 'tool.json'), (input) => toolManifest.parse(JSON.parse(input)));
-			if (tool.kind === 'module') await expectPath(join(directory, 'index.ts'), 'file');
+			if (tool.kind === 'module') await parseFile(join(directory, 'index.ts'), (source) => {
+				if (!new Bun.Transpiler({ loader: 'ts' }).scan(source).exports.includes('default')) {
+					throw new Error('Module tools need a default export');
+				}
+			});
 			return { ...tool, id, directory };
 		}),
 	]);
-	requireDefinition(agents, manager, 'manager');
+	requireDefinition(agents, manager, `manager referenced by ${join(root, 'space.yaml')}`);
 	for (const command of ['exit', 'reload']) {
-		if (commands.has(command)) throw new Error(`/${command} is reserved by MAS`);
+		if (commands.has(command)) throw new Error(`${join(root, 'commands', `${command}.md`)}: /${command} is reserved by MAS`);
 	}
 	for (const agent of agents.values()) {
-		for (const id of agent.skills) requireDefinition(skills, id, `skill referenced by ${agent.id}`);
+		const path = join(root, 'agents', `${agent.id}.md`);
+		for (const id of agent.skills) requireDefinition(skills, id, `skill referenced by ${path}`);
 		for (const id of agent.tools) {
-			const tool = requireDefinition(tools, id, `tool referenced by ${agent.id}`);
-			if (tool.kind === 'builtin' && tool.handler === 'delegate' && agent.id !== manager) {
-				throw new Error(`Only the .space manager may use delegation tool ${id}`);
+			const tool = requireDefinition(tools, id, `tool referenced by ${path}`);
+			if (isDelegationTool(tool) && agent.id !== manager) {
+				throw new Error(`${path}: Only the .space manager may use delegation tool ${id}`);
 			}
 		}
 	}
-	for (const command of commands.values()) requireDefinition(agents, command.agent, `agent referenced by /${command.id}`);
+	for (const command of commands.values()) requireDefinition(agents, command.agent, `agent referenced by ${join(root, 'commands', `${command.id}.md`)}`);
 	return { root, cwd, manager, agents, commands, skills, tools };
 }

@@ -1,5 +1,6 @@
 ---
 description: Reviews team designs, agent prompts and reusable workflows.
+model: openai/gpt-5.6-terra
 skills:
   - team-bootstrap
 tools:

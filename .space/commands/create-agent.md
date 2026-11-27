@@ -5,4 +5,4 @@ agent: agent-creator
 
 Design and create an agent definition for: $ARGUMENTS
 
-Inspect the team first, reuse existing capabilities, create any missing skill/tool dependencies before the agent, then create the agent with validated IDs. Add a companion command only if the workflow should be requestable by name. Report the created file paths and tell the user to `/reload`.
+Have the agent-creator inspect the team and reuse existing capabilities. Coordinate any missing skill or tool dependencies with the appropriate specialists before proceeding. Add a companion command only if the workflow should be requestable by name. Review and report the created file paths, then tell the user to `/reload`.

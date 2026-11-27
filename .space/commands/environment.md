@@ -1,9 +1,9 @@
 ---
 description: Report installed harnesses and available OpenCode providers/models to inform model selection.
-agent: manager
+agent: model-curator
 ---
 
-Use your `environment-info` tool to inspect this workspace, then report:
+Have the model-curator use `environment-info` to inspect this workspace and report:
 
 1. Which ACP harnesses are installed (executable paths and auth commands), and which one `.space` teams can actually use.
 2. Which providers and model IDs OpenCode exposes, grouped by provider, with model counts.

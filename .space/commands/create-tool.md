@@ -5,4 +5,4 @@ agent: tool-creator
 
 Design and create a tool for: $ARGUMENTS
 
-Choose template vs module, define inputs with explicit required flags, implement safely under the workspace root, and create with `create-tool`. Verify the generated files, include an example invocation, and tell the user to `/reload`.
+Have the tool-creator choose template vs module, define inputs with explicit required flags, and use `create-tool`. Ask for verification and an example invocation, then summarize the result and tell the user to `/reload`.

@@ -4,36 +4,38 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { MAS } from '../main';
-import { createDefinition, createInput, createTool, createToolInput, inspectSpace } from './bootstrap';
-import { id as agentId, loadSpace, requireDefinition, text, type Space, type SpaceAgent } from './loader';
+import { assignTool, assignToolInput, createDefinition, createInput, createTool, createToolInput, inspectSpace, updateAgent, updateAgentInput } from './bootstrap';
+import { id as definitionId, requireDefinition, text, toolsForAgent, type SpaceAgent } from './loader';
+import { loadModelPolicy, modelAccess } from './model-routing';
+import { currentRevision, readRevision, type SpaceRevision } from './revisions';
 
-export function spaceMcpServer(space: Space, agent: SpaceAgent, shutdown?: AbortSignal) {
+export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown?: AbortSignal) {
 	const server = new McpServer({ name: 'space', version: '1.0.0' }, { capabilities: { tools: {} } });
 	const reply = (value: unknown) => ({
 		content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '' }],
 	});
-	for (const id of new Set(agent.tools)) {
-		const tool = requireDefinition(space.tools, id, 'tool');
-		const { description } = tool;
+	for (const tool of toolsForAgent(space, agent)) {
+		const { id, description } = tool;
 		if (tool.kind === 'builtin') {
 			if (tool.handler === 'inspect') {
-				server.registerTool(id, { description, inputSchema: z.object({}) }, async () => reply(await inspectSpace(space.cwd)));
+				server.registerTool(id, { description, inputSchema: z.object({}) }, () => reply(inspectSpace(space)));
 			} else if (tool.handler === 'create-tool') {
 				server.registerTool(id, { description, inputSchema: createToolInput }, async (input) => reply(await createTool(space.cwd, input)));
+			} else if (tool.handler === 'update-agent') {
+				server.registerTool(id, { description, inputSchema: updateAgentInput }, async (input) => reply(await updateAgent(space.cwd, input)));
+			} else if (tool.handler === 'assign-tool') {
+				server.registerTool(id, { description, inputSchema: assignToolInput }, async (input) => reply(await assignTool(space.cwd, input)));
+			} else if (tool.handler === 'model-access') {
+				server.registerTool(id, { description, inputSchema: z.object({}) }, async (_input, ctx) =>
+					reply(await modelAccess(await loadModelPolicy(), ctx.mcpReq.signal)));
 			} else if (tool.handler === 'delegate') {
-				if (agent.id !== space.manager) continue;
-				const inputSchema = z.strictObject({ agentId, task: text });
-				server.registerTool(id, { description, inputSchema }, async ({ agentId, task }, ctx) => {
-					if (agentId === space.manager) throw new Error('Delegate to a specialist, not the manager');
-					requireDefinition(space.agents, agentId, 'specialist');
+				const inputSchema = z.strictObject({ agentId: definitionId, task: text,
+					route: definitionId.optional().describe('Approved one-run model route alias, or auto if enabled. Omit to use the agent default.'),
+				});
+				server.registerTool(id, { description, inputSchema }, async ({ agentId, task, route }, ctx) => {
 					const signals = [ctx.mcpReq.signal, AbortSignal.timeout(90_000)];
 					if (shutdown) signals.push(shutdown);
-					let stopReason: string | undefined;
-					const { response } = await new MAS(space.cwd).ask(task, AbortSignal.any(signals), null, 'OpenCode', agentId, {
-						chunk() {},
-					end(_response, reason) { stopReason = reason; },
-					});
-					return reply({ agentId, response, stopReason });
+					return reply(await new MAS(space.cwd, space).delegate(agentId, task, route, AbortSignal.any(signals)));
 				});
 			} else {
 				server.registerTool(id, { description, inputSchema: createInput }, async (input) => reply(await createDefinition(space.cwd, input)));
@@ -58,9 +60,9 @@ export function spaceMcpServer(space: Space, agent: SpaceAgent, shutdown?: Abort
 }
 
 if (import.meta.main) {
-	const [cwd, agentId] = Bun.argv.slice(2);
-	if (!cwd || !agentId) throw new Error('Usage: bun src/space/mcp.ts <workspace> <agent-id>');
-	const space = await loadSpace(cwd);
+	const [cwd, agentId, revision] = Bun.argv.slice(2);
+	if (!cwd || !agentId) throw new Error('Usage: bun src/space/mcp.ts <workspace> <agent-id> [revision]');
+	const space = revision === undefined ? await currentRevision(cwd) : await readRevision(cwd, revision);
 	if (!space) throw new Error(`No .space team in ${cwd}`);
 	const agent = requireDefinition(space.agents, agentId, 'agent');
 	const shutdown = new AbortController();

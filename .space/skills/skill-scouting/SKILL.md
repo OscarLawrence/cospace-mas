@@ -15,7 +15,7 @@ Use when the user asks for a new skill, asks what knowledge the team is missing,
 4. For each candidate, draft a skill with frontmatter `name` and a `description` that says when to apply, then a body with `## When to apply`, a numbered `## Procedure`, and `## Boundaries`. Keep one reusable concern per skill and make steps executable.
 5. Create with `create` (kind `skill`). Do not hand-write `.space/skills/**`.
 6. Recommend which agents should receive each new skill; report recommendations to the manager rather than editing agent files yourself.
-7. Verify with `inspect`, report created paths, and tell the user to `/reload`.
+7. Verify the created draft files and return their paths and assignment recommendations to the manager.
 
 ## Boundaries
 - No duplicate or vague skills; no overlapping scope with `team-bootstrap`, `bun-conventions`, `dogfood-loop`, `review-checklist`, or the creator skills.

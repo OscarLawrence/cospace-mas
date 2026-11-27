@@ -82,7 +82,7 @@ export default async function environmentInfo(
 		},
 		notes: [
 			'.space agents choose a model with `model: provider/model` in .space/agents/<id>.md; omit it to let OpenCode choose.',
-			'Models are per agent definition, not per task; MAS has no runtime model routing.',
+			'Agent definitions set default models; configured delegations can override them. Run model-access (if assigned) for policy and subscription information.',
 			'Only model IDs are reported here; provider credentials are never read or printed.',
 		],
 	};

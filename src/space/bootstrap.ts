@@ -1,7 +1,9 @@
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { expectPath, id, loadSpace, modelId, requireDefinition, text, toolInputs, type Space } from './loader';
+import { exchangeDraft, withDraftLock } from './draft-fs';
+import { expectPath, id, isDelegationTool, modelId, requireDefinition, text, toolInputs, toolsForAgent, type Space, type SpaceAgent } from './loader';
+import { copyRegularTree, validateDraft, withDraftStage } from './revisions';
 
 export const createInput = z.strictObject({
 	kind: z.enum(['agent', 'skill', 'command', 'tool']),
@@ -26,6 +28,17 @@ export const createToolInput = z.strictObject({
 	assignTo: id.optional().describe('Existing agent to give the new tool to. Omit to leave it unassigned.'),
 });
 
+export const updateAgentInput = z.strictObject({
+	agentId: id,
+	description: text.optional(),
+	body: text.optional(),
+	model: modelId.nullable().optional().describe('Set a model, or pass null to clear it.'),
+	skills: z.array(id).optional().describe('Replace the agent’s skill list.'),
+	tools: z.array(id).optional().describe('Replace the agent’s tool list.'),
+});
+
+export const assignToolInput = z.strictObject({ agentId: id, toolId: id });
+
 export function createTool(cwd: string, { inputsJson, ...input }: z.output<typeof createToolInput>) {
 	let parsed: unknown = {};
 	if (inputsJson !== undefined) {
@@ -39,25 +52,72 @@ export function createTool(cwd: string, { inputsJson, ...input }: z.output<typeo
 	return createDefinition(cwd, { ...input, kind: 'tool', inputs });
 }
 
-export async function inspectSpace(cwd: string) {
-	const space = await liveSpace(cwd);
+export function inspectSpace(space: Space) {
 	return {
 		manager: space.manager,
-		agents: [...space.agents.values()].map(({ id, description, model, skills, tools }) => ({ id, description, model, skills, tools })),
+		agents: [...space.agents.values()].map((agent) => ({
+			id: agent.id, description: agent.description, model: agent.model,
+			skills: agent.id === space.manager ? [] : agent.skills,
+			tools: toolsForAgent(space, agent).map(({ id }) => id),
+		})),
 		skills: [...space.skills.values()].map(({ id, description }) => ({ id, description })),
 		commands: [...space.commands.values()].map(({ id, description, agent }) => ({ id, description, agent })),
 		tools: [...space.tools.values()].map(({ id, description, kind }) => ({ id, description, kind })),
 	};
 }
 
-async function liveSpace(cwd: string) {
-	const space = await loadSpace(cwd);
-	if (!space) throw new Error('No .space team in this workspace');
-	return space;
-}
-
 function markdown(meta: object, body: string) {
 	return `---\n${Bun.YAML.stringify(meta, null, 2).trimEnd()}\n---\n\n${body}\n`;
+}
+
+const reload = 'Type /reload in MAS chat to use the updated draft.';
+
+async function editDraft<T>(cwd: string, edit: (space: Space) => Promise<T>) {
+	const draft = join(resolve(cwd), '.space');
+	return withDraftStage(cwd, (stage) => withDraftLock(dirname(stage), async () => {
+		await expectPath(draft, 'directory');
+		const candidate = join(stage, '.space');
+		await copyRegularTree(draft, candidate);
+		const result = await edit(await validateDraft(cwd, candidate));
+		await validateDraft(cwd, candidate);
+		exchangeDraft(draft, candidate);
+		return { ...result, reload };
+	}));
+}
+
+function writeAgent(space: Space, { id, body, model, ...meta }: Omit<SpaceAgent, 'model'> & { model?: string | null }) {
+	return writeFile(join(space.root, 'agents', `${id}.md`), markdown({ ...meta, ...(model && { model }) }, body));
+}
+
+function addTool(space: Space, agent: SpaceAgent, toolId: string) {
+	checkManagerTools(space, agent.id, [toolId]);
+	return writeAgent(space, { ...agent, tools: [...new Set([...agent.tools, toolId])] });
+}
+
+function checkManagerTools(space: Space, agentId: string, toolIds: string[]) {
+	if (agentId === space.manager && toolIds.some((id) => {
+		const tool = space.tools.get(id);
+		return !tool || !isDelegationTool(tool);
+	})) throw new Error('The .space manager can only use delegation tools');
+}
+
+export function updateAgent(cwd: string, input: z.input<typeof updateAgentInput>) {
+	const { agentId, ...changes } = updateAgentInput.parse(input);
+	return editDraft(cwd, async (space) => {
+		const agent = requireDefinition(space.agents, agentId, 'agent');
+		if (changes.tools) checkManagerTools(space, agentId, changes.tools);
+		await writeAgent(space, { ...agent, ...changes });
+		return { updated: `.space/agents/${agentId}.md` };
+	});
+}
+
+export function assignTool(cwd: string, input: z.input<typeof assignToolInput>) {
+	const { agentId, toolId } = assignToolInput.parse(input);
+	return editDraft(cwd, async (space) => {
+		requireDefinition(space.tools, toolId, 'tool');
+		await addTool(space, requireDefinition(space.agents, agentId, 'agent'), toolId);
+		return { assignedTo: agentId, toolId };
+	});
 }
 
 async function directory(space: Space, name: string) {
@@ -67,10 +127,13 @@ async function directory(space: Space, name: string) {
 	return path;
 }
 
-export async function createDefinition(cwd: string, input: z.input<typeof createInput>) {
+export function createDefinition(cwd: string, input: z.input<typeof createInput>) {
 	const value = createInput.parse(input);
+	return editDraft(cwd, (space) => createInDraft(space, value));
+}
+
+async function createInDraft(space: Space, value: z.output<typeof createInput>) {
 	const { kind, id, description, body } = value;
-	const space = await liveSpace(cwd);
 	let path: string;
 	if (kind === 'agent') {
 		const { skills = [], tools = [] } = value;
@@ -86,49 +149,19 @@ export async function createDefinition(cwd: string, input: z.input<typeof create
 		await writeFile(path, markdown({ description, agent }, body), { flag: 'wx' });
 	} else {
 		const assignee = kind === 'tool' && value.assignTo ? requireDefinition(space.agents, value.assignTo, 'agent') : undefined;
-		if (kind === 'tool' && value.implementation === 'module') {
-			const transpiler = new Bun.Transpiler({ loader: 'ts' });
-			if (!transpiler.scan(body).exports.includes('default')) throw new Error('Module tools need a default function export');
-		}
 		const folder = join(await directory(space, `${kind}s`), id);
 		await mkdir(folder);
-		try {
-			if (kind === 'skill') {
-				path = join(folder, 'SKILL.md');
-				await writeFile(path, markdown({ name: id, description }, body), { flag: 'wx' });
-			} else {
-				path = join(folder, 'tool.json');
-				const kind = value.implementation ?? 'template';
-				const manifest = { kind, description, inputs: value.inputs ?? {}, ...(kind === 'template' ? { template: body } : {}) };
-				if (kind === 'module') await writeFile(join(folder, 'index.ts'), `${body}\n`, { flag: 'wx' });
-				await writeFile(path, `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
-				if (assignee) {
-					await assignTool(cwd, assignee.id, id);
-				}
-			}
-		} catch (error) {
-			await rm(folder, { recursive: true, force: true });
-			throw error;
+		if (kind === 'skill') {
+			path = join(folder, 'SKILL.md');
+			await writeFile(path, markdown({ name: id, description }, body), { flag: 'wx' });
+		} else {
+			path = join(folder, 'tool.json');
+			const kind = value.implementation ?? 'template';
+			const manifest = { kind, description, inputs: value.inputs ?? {}, ...(kind === 'template' ? { template: body } : {}) };
+			if (kind === 'module') await writeFile(join(folder, 'index.ts'), `${body}\n`, { flag: 'wx' });
+			await writeFile(path, `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
+			if (assignee) await addTool(space, assignee, id);
 		}
 	}
-	return { created: relative(space.cwd, path), ...(value.assignTo && kind === 'tool' && { assignedTo: value.assignTo }), reload: 'Type /reload in MAS chat to use the new definition.' };
-}
-
-// Serialize read/modify/write assignments from parallel MCP calls in this process.
-let assignments = Promise.resolve();
-function assignTool(cwd: string, agentId: string, toolId: string) {
-	const result = assignments.then(async () => {
-		const space = await liveSpace(cwd);
-		const { id, body, model, ...meta } = requireDefinition(space.agents, agentId, 'agent');
-		const folder = join(space.root, 'agents');
-		const temp = join(folder, `.${id}-${crypto.randomUUID()}.tmp`);
-		try {
-			await writeFile(temp, markdown({ ...meta, ...(model && { model }), tools: [...new Set([...meta.tools, toolId])] }, body), { flag: 'wx' });
-			await rename(temp, join(folder, `${id}.md`));
-		} finally {
-			await rm(temp, { force: true });
-		}
-	});
-	assignments = result.catch(() => {});
-	return result;
+	return { created: join('.space', relative(space.root, path)), ...(value.assignTo && kind === 'tool' && { assignedTo: value.assignTo }) };
 }

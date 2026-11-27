@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "update-agent",
+  "description": "Update an existing agent's description, instructions, model, skills, or tools in the team draft. Omitted fields are preserved."
+}

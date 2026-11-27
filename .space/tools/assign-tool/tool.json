@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "assign-tool",
+  "description": "Assign an existing tool to an agent in the team draft without replacing the agent's other tools."
+}

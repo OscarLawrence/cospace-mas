@@ -71,7 +71,8 @@ cancels an active turn by closing the connection; `/reconnect` resumes from the
 last known session ID without resending the interrupted prompt. Use `/new` for
 a fresh chat and `/help` for client commands. Talk to the manager in plain
 language, or use a workflow shortcut such as `/team` or `/review-team`.
-The manager decides whether to delegate and reports back in the same chat.
+The manager is the team's sole point of contact: it delegates operational
+work, reviews the results, and reports back in the same chat.
 
 Ctrl+C or `/exit` closes the client and prints the session ID. Use `--session`
 to resume the conversation (the on-screen transcript starts empty). Use the
@@ -138,12 +139,46 @@ use the result to answer in the manager conversation. `/exit` prints the
 manager's session ID. To reconnect, run `bun run src/index.ts <session-id>`
 from the same directory.
 
-Ask the manager to create a capability, for example: “Create a release-notes
-skill, an agent that uses it, and a `/release-notes` workflow.”
-The manager uses `space_create-tool` to create tools and can assign a new tool
-to an existing agent in the same call. Type `/reload` after editing or creating
-agents, skills, commands, or tools. MAS validates the updated team, restarts
-OpenCode, and reconnects to the same session ID.
+Ask the manager to coordinate a change, for example: “Create a release-notes
+skill, an agent that uses it, and a `/release-notes` workflow.” The manager
+works from the active team roster and can only call delegation tools. It keeps
+the team coherent by routing work to specialists and reviewing their results.
+The agent creator can use `space_update-agent`, and the tool creator can use
+`space_assign-tool` or create and assign a tool together with
+`space_create-tool`. These tools edit the `.space/` draft. Type
+`/reload` to validate it and reconnect OpenCode to the same conversation with
+the new revision. On validation failure, MAS reports the file and error; the
+current manager and its delegates keep using their previous revision.
+
+### Drafts, revisions, and write access
+
+- `.space/` is the editable draft. On first use, MAS validates it and saves a
+  snapshot under `.mas-space/`. After that, new ACP connections use the last
+  published revision, even if the draft is broken. `/reload` validates a new
+  snapshot before atomically replacing the last-known-good pointer. The Compose
+  workspace bind mount preserves this store across container restarts. Keep the
+  store if you need to recover from a broken draft; deleting it requires a valid
+  draft on the next connection.
+- A live connection, its assigned tools, and its delegates are pinned to
+  the same snapshot. Other live chats keep their snapshots when one chat
+  reloads. Reconnecting later uses the last published revision. MAS retains
+  previous snapshots for live connections; there is no automatic pruning yet.
+- Structured tools copy the draft, apply all changes for the call, validate the
+  whole candidate, then atomically exchange the draft directories. A failed
+  operation leaves the original draft untouched. This requires Linux/glibc and
+  a filesystem that supports atomic directory exchange (as in the development
+  container on supported mounts). Reload and structured tools share a lock;
+  pause manual edits and other draft writers during those operations because
+  external writers do not take that lock. Structured edits require a valid
+  starting draft; repair a malformed file before using them.
+- The revision boundary is enforced by MAS's paths and tool code: structured
+  editors write the draft, and the stock `space_write-file` rejects the revision
+  store, symlinks, and hard-linked files. OpenCode profiles deny unassigned tools
+  by default. These controls are **not an OS sandbox**: an assigned
+  `space_run-command` or custom module runs as the same user as MAS and can
+  change `.mas-space/` directly. Module imports outside the revision are also
+  live workspace code. Limit shell and module tools to trusted use; prompt
+  instructions cannot enforce filesystem isolation.
 
 ### Define the team in `.space/`
 
@@ -155,8 +190,85 @@ OpenCode, and reconnects to the same session ID.
 | `commands/<id>.md` | YAML frontmatter with `description` and suggested `agent`; Markdown prompt for the manager with optional `$ARGUMENTS` |
 | `tools/<id>/tool.json` | Tool manifest with a `description`, `kind`, and inputs for custom tools |
 
-Set `model: provider/model` in an agent's frontmatter to select its model. Use
-`opencode models` to list available IDs. Omit `model` to let OpenCode choose.
+The seed team explicitly selects models for the OpenAI OAuth connection:
+`openai/gpt-5.6-terra` for the manager, builder, tool creator, and reviewers;
+`openai/gpt-5.6-luna` for exploration, skill scouting, agent authoring, and model
+inventory. Verify access with a short prompt using your own login: a model
+listed by `opencode models` isn't necessarily available to that account. For a
+different provider, set `model: provider/model` in each agent's frontmatter to
+an available equivalent. If using `MAS_MODEL_POLICY`, approve the models used by
+delegates in that policy too. Type `/reload` to activate model changes.
+
+### Subscription-aware delegation
+
+Set `MAS_MODEL_POLICY` to the absolute path of an operator-managed YAML file to
+enable model routing for `space_delegate`. Put it outside the agent workspace.
+With Compose, put it in the `dev-home` volume and set `MAS_MODEL_POLICY` to its
+container path (e.g. `/home/dev/model-policy.yaml`) before starting `dev`.
+Without this setting, ordinary delegations use the existing agent or harness default.
+
+Example policy (replace the provider and model IDs with ones available to your
+OpenCode login):
+
+```yaml
+version: 1
+auto: shadow                  # off (default), shadow, or on
+allowMetered: false           # blocks metered and unknown billing by default
+defaultRoute: fast            # used when the agent has no model in frontmatter
+connections:
+  chatgpt:
+    provider: openai           # OpenCode provider ID, unique per connection
+    billing: included          # included, free, metered, or unknown
+    autoReservePercent: 15     # skip automatic selections below this headroom
+    telemetry:
+      kind: codex
+      home: /home/dev/.codex    # the same ChatGPT account as the OpenCode login
+routes:
+  fast: { connection: chatgpt, model: openai/YOUR_FAST_MODEL }
+  deep: { connection: chatgpt, model: openai/YOUR_DEEP_MODEL }
+agents:
+  reviewer: { fast: fast, deep: deep }
+```
+
+- **Default:** Omit `route`. With a policy configured, the agent's `model:`
+  must match an approved route. If it has no `model:`, MAS uses `defaultRoute`.
+- **Override:** Pass `route: "deep"` (or another approved alias) alongside
+  `agentId` and `task`. It applies to one delegation. If the route is blocked,
+  the tool returns the reason.
+- **Automatic:** Pass `route: "auto"` for an agent with tier mappings. Local
+  rules classify clear routine or reasoning-heavy tasks before execution. If
+  there is no match or the candidate is blocked, MAS tries the approved default.
+  `shadow` keeps the default and returns the proposed selection in
+  `routing.shadow`; `on` applies it. The tool result includes the selected
+  model and a routing reason.
+
+`model-curator` can call `space_model-access` to see aliases, declared billing,
+and sanitized quota windows. Reload the space to make this tool available in
+existing revisions. Policy file changes are read on subsequent tool calls and
+do not require `/reload`.
+
+**Quota sources:** `codex` queries the installed Codex App Server for the plan
+and usage windows for the specified Codex home. The default bucket used for
+routing is `codex`; set `quotaBucket` on the connection if appropriate. For
+Claude Code, set `telemetry: { kind: claude-statusline, file: /absolute/quota.json }`
+and use the following as (or within) your Claude Code status-line command:
+
+```sh
+bun /absolute/path/to/cospace-mas/src/space/subscriptions.ts /absolute/quota.json
+```
+
+The collector writes only quota percentages and reset times. Use a private
+directory writable by the status-line process and readable by MAS. Each source
+must describe the same account as its OpenCode connection; MAS does not verify
+account equivalence or configure the provider login. For OpenCode Go or other
+connections without live telemetry, omit `telemetry` and optionally declare
+`plan`. Missing, stale (over 15 minutes old), and expired quota data is reported
+as unknown; the route then relies on declared billing policy. Configure
+subscription overage and hard spending limits with the provider. Routing checks
+apply to delegations; they do not cap provider-side spending or govern direct
+manager or specialist chat sessions.
+
+### How space tools run
 
 Tool inputs are an object keyed by argument name, with `{ "description": "...", "required": false }`
 as each value (`required` defaults to `true`). A `template` tool interpolates

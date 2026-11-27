@@ -3,7 +3,9 @@ import { resolve } from 'node:path';
 import { installedAgentPresets, type AgentPreset } from './acp/agents';
 import { runPrompt, withAgentSession, type AgentSession } from './acp/session';
 import { prepareOpenCode } from './harness/opencode';
-import { loadSpace, requireDefinition, type Space } from './space/loader';
+import { requireDefinition } from './space/loader';
+import { loadModelPolicy, routeDelegation } from './space/model-routing';
+import { currentRevision, reloadRevision, type SpaceRevision } from './space/revisions';
 import { workflowPrompt } from './space/workflow';
 
 type AuthStop = AbortController | AbortSignal;
@@ -67,7 +69,7 @@ async function sendPrompt(
 export class MAS {
 	availableAcps: AgentPreset[];
 
-	constructor(public cwd: string = process.cwd()) {
+	constructor(public cwd: string = process.cwd(), private readonly pinnedSpace?: SpaceRevision) {
 		this.availableAcps = installedAgentPresets();
 	}
 
@@ -105,8 +107,9 @@ export class MAS {
 
 	private prepare(
 		acp: AgentPreset | string | null,
-		space: Space | null,
+		space: SpaceRevision | null,
 		agentId?: string,
+		model?: string,
 	) {
 		if (!space) {
 			if (agentId)
@@ -129,7 +132,22 @@ export class MAS {
 		if (!harness) throw new Error('Install OpenCode to run this .space team');
 		if (harness.name !== 'OpenCode')
 			throw new Error(`No .space adapter for ${harness.name}`);
-		return { harness, options: prepareOpenCode(space, agent), agent };
+		return { harness, options: prepareOpenCode(space, agent, model), agent };
+	}
+
+	public async delegate(agentId: string, task: string, route: string | undefined, signal: AbortSignal) {
+		const space = this.pinnedSpace;
+		if (!space || agentId === space.manager) throw new Error('Delegate to a specialist, not the manager');
+		const agent = requireDefinition(space.agents, agentId, 'specialist');
+		const routing = await routeDelegation(await loadModelPolicy(), { agentId, task, route, model: agent.model }, signal);
+		signal.throwIfAborted();
+		const { harness, options } = this.prepare('OpenCode', space, agentId, routing.model);
+		let stopReason: string | undefined;
+		const response = await withAgentSession(harness.command, signal, (session) => sendPrompt(session, task, {
+			chunk() {},
+			end(_response, reason) { stopReason = reason; },
+		}), this.cwd, undefined, options);
+		return { agentId, response, stopReason, routing };
 	}
 
 	/**
@@ -192,7 +210,7 @@ export class MAS {
 			};
 		}
 
-		const space = await loadSpace(this.cwd);
+		const space = this.pinnedSpace ?? await currentRevision(this.cwd);
 		const { harness, options, agent } = this.prepare(acp, space, agentId);
 		return withAgentSession(
 			harness.command,
@@ -217,11 +235,8 @@ export class MAS {
 	): Promise<{ sessionId: SessionId | null }> {
 		if (stop.signal.aborted) return { sessionId: null };
 
-		const prepare = async (id?: string) => {
-			const space = await loadSpace(this.cwd);
-			return { space, ...this.prepare(acp, space, id) };
-		};
-		type Prepared = Awaited<ReturnType<typeof prepare>>;
+		const prepare = (space: SpaceRevision | null) => ({ space, ...this.prepare(acp, space, agentId) });
+		type Prepared = ReturnType<typeof prepare>;
 		let reloading = false;
 		const run = ({ space, harness, options, agent }: Prepared) =>
 			withAgentSession(
@@ -246,7 +261,7 @@ export class MAS {
 							try {
 								return {
 									sessionId: session.sessionId,
-									next: await prepare(agentId),
+									next: await reloadRevision(this.cwd, prepare),
 								};
 							} catch (error) {
 								io.error(
@@ -264,7 +279,7 @@ export class MAS {
 				options,
 			);
 
-		let current = await prepare(agentId);
+		let current = prepare(this.pinnedSpace ?? await currentRevision(this.cwd));
 		while (!stop.signal.aborted) {
 			try {
 				const result = await run(current);

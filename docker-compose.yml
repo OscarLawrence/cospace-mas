@@ -12,6 +12,7 @@ services:
       MAS_HOST: 0.0.0.0
       MAS_PORT: "3000"
       MAS_TUI_IN_CONTAINER: "1"
+      MAS_MODEL_POLICY: "${MAS_MODEL_POLICY:-}"
     ports:
       - "127.0.0.1:${MAS_PORT:-3000}:3000"
     stdin_open: true

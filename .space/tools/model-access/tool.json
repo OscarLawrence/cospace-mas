@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "model-access",
+  "description": "Read operator-approved model routes, billing classes and available subscription quota snapshots. No credentials are returned."
+}

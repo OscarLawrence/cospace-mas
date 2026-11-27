@@ -1,5 +1,6 @@
 ---
 description: Audits source and team changes for correctness, Bun conventions and .space integrity, read-only.
+model: openai/gpt-5.6-terra
 skills:
   - review-checklist
   - bun-conventions

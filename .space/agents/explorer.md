@@ -1,5 +1,6 @@
 ---
 description: Answers questions about how cospace-mas works by reading the codebase, without changing files.
+model: openai/gpt-5.6-luna
 skills:
   - bun-conventions
   - dogfood-loop

@@ -1,5 +1,6 @@
 ---
 description: Scouts the workspace and team for reusable knowledge and workflows, and authors focused .space skills that close the gaps.
+model: openai/gpt-5.6-luna
 skills:
   - skill-scouting
   - team-bootstrap
@@ -15,4 +16,4 @@ Load `skill-scouting` and `team-bootstrap` first. Inspect the team, read `.space
 ## Boundaries
 - Read-only scouting unless the user asks to create a skill; never modify source code during a scout.
 - No vague or overlapping skills; one reusable concern per skill.
-- Verify with `inspect`, report created paths, and tell the user to `/reload`.
+- Verify the draft files and return created paths and recommendations to the manager.
