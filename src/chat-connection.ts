@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export type ChatOptions = { sessionId?: string; agentId?: string; acp?: string };
+export type ChatOptions = { sessionId?: string; agentId?: string; acp?: string; token?: string };
 export type ChatState = 'disconnected' | 'connecting' | 'ready' | 'working' | 'disconnecting';
 
 const chatEvent = z.discriminatedUnion('type', [
@@ -18,11 +18,12 @@ export function chatEndpoint(address: string) {
 	const url = new URL(address);
 	const protocols: Record<string, string> = { 'http:': 'ws:', 'https:': 'wss:', 'ws:': 'ws:', 'wss:': 'wss:' };
 	const protocol = protocols[url.protocol];
-	if (!protocol || url.username || url.password || url.search || url.hash || !['/', '/chat'].includes(url.pathname)) {
-		throw new Error('Use a MAS server URL such as http://127.0.0.1:3000');
+	if (!protocol || url.username || url.password || url.search || url.hash ||
+		!['/', '/chat'].includes(url.pathname) && !/^\/spaces\/[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*\/chat$/.test(url.pathname)) {
+		throw new Error('Use a MAS server URL or a published CoSpace manager chat URL');
 	}
 	url.protocol = protocol;
-	url.pathname = '/chat';
+	if (url.pathname === '/') url.pathname = '/chat';
 	return url;
 }
 
@@ -52,11 +53,11 @@ export class ChatConnection {
 		this.close();
 		if (fresh) this.currentSession = undefined;
 		const url = new URL(this.endpoint);
-		const { agentId, acp } = this.options;
+		const { agentId, acp, token } = this.options;
 		for (const [key, value] of Object.entries({ sessionId: this.sessionId, agentId, acp })) {
 			if (value) url.searchParams.set(key, value);
 		}
-		const socket = this.socket = new WebSocket(url);
+		const socket = this.socket = token ? new WebSocket(url, { headers: { authorization: `Bearer ${token}` } }) : new WebSocket(url);
 		this.setState('connecting');
 		let opened = false;
 		socket.onopen = () => { opened = true; };

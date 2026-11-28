@@ -285,6 +285,20 @@ MAS validates references and the OpenCode adapter registers native profiles
 and skills through a per-process config. ACP attaches a stdio MCP server
 exposing the selected member's tools. OpenCode is the current `.space` adapter.
 
+### Optional space knowledge base
+
+The CoSpace launcher sets `MAS_KB_URL` on each registered MAS runtime. An
+operator running MAS separately can set it to the base URL of a trusted,
+compatible CoSpace KB service. When it is set, OpenCode team agents get
+`space_kb-home`, `space_kb-get`, and `space_kb-search`; these names take
+precedence over same-named workspace tools. The tools read Markdown and return
+the current database version. MAS does not provision a KB on its own, write
+pages, pin reads to a revision, or record a Git review workflow there.
+
+The sibling CoSpace Docker smoke test uses scripted ACP to call the real MCP
+handlers and database. It does not establish that a live model will choose the
+right tool or cite a page correctly.
+
 ## Chat with a raw ACP agent
 
 ```bash

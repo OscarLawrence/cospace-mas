@@ -183,7 +183,8 @@ export function mountChat(renderer: CliRenderer, endpoint: URL, options: ChatOpt
 const usage = `Usage: bun run tui [--url URL] [--session ID] [--agent ID] [--acp NAME]
 
 Connect to the MAS chat API. By default, use MAS_URL or http://127.0.0.1:3000
-(MAS_PORT overrides the default port).`;
+(MAS_PORT overrides the default port). For a published CoSpace manager, use
+its full chat URL and set MAS_TOKEN to the space's bearer token.`;
 
 function loginToOpenCode(signal: AbortSignal) {
 	const openCodeLogin = ['opencode', 'auth', 'login'];
@@ -206,12 +207,18 @@ async function main() {
 	if ([url, session, agent, acp].some((value) => value !== undefined && !value.trim())) throw new Error(usage);
 	const local = `http://127.0.0.1:${Bun.env.MAS_PORT || '3000'}`;
 	const endpoint = chatEndpoint(url ?? Bun.env.MAS_URL ?? local);
+	const published = endpoint.pathname.startsWith('/spaces/');
+	const token = published ? Bun.env.MAS_TOKEN : undefined;
+	if (published && (!token || agent || acp)) throw new Error('Published manager chat requires MAS_TOKEN and does not accept --agent or --acp');
+	if (token && endpoint.protocol !== 'wss:' && !['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname)) {
+		throw new Error('Use WSS for a remote manager chat');
+	}
 	const login = endpoint.href === chatEndpoint(local).href && (!acp || acp === 'OpenCode') ? loginToOpenCode : undefined;
 	if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('MAS TUI needs an interactive terminal.');
 	const renderer = await createCliRenderer({ screenMode: 'alternate-screen', exitOnCtrlC: true, backgroundColor: colors.background });
 	let chat: ChatConnection | undefined;
 	try {
-		chat = mountChat(renderer, endpoint, { sessionId: session, agentId: agent, acp }, login);
+		chat = mountChat(renderer, endpoint, { sessionId: session, agentId: agent, acp, token }, login);
 		await renderer.closed;
 	} finally {
 		renderer.destroy();

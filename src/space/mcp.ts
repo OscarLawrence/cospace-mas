@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { MAS } from '../main';
+import { kbSlug, kbTools, kbUrl, readKb } from './kb';
 import { assignTool, assignToolInput, createDefinition, createInput, createTool, createToolInput, inspectSpace, updateAgent, updateAgentInput } from './bootstrap';
 import { id as definitionId, requireDefinition, text, toolsForAgent, type SpaceAgent } from './loader';
 import { loadModelPolicy, modelAccess } from './model-routing';
@@ -14,8 +15,17 @@ export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown
 	const reply = (value: unknown) => ({
 		content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '' }],
 	});
+	if (kbUrl()) {
+		server.registerTool('kb-home', { description: 'Open the home page of this space’s knowledge base.', inputSchema: z.strictObject({}) },
+			async (_input, ctx) => reply(await readKb('/pages/home', ctx.mcpReq.signal)));
+		server.registerTool('kb-get', { description: 'Open a page by slug in this space’s knowledge base.', inputSchema: z.strictObject({ slug: kbSlug }) },
+			async ({ slug }, ctx) => reply(await readKb(`/pages/${slug}`, ctx.mcpReq.signal)));
+		server.registerTool('kb-search', { description: 'Search this space’s documentation and decisions.', inputSchema: z.strictObject({ query: z.string().max(200) }) },
+			async ({ query }, ctx) => reply(await readKb(`/search?${new URLSearchParams({ q: query })}`, ctx.mcpReq.signal)));
+	}
 	for (const tool of toolsForAgent(space, agent)) {
 		const { id, description } = tool;
+		if (kbUrl() && kbTools.some(name => name === id)) continue;
 		if (tool.kind === 'builtin') {
 			if (tool.handler === 'inspect') {
 				server.registerTool(id, { description, inputSchema: z.object({}) }, () => reply(inspectSpace(space)));
