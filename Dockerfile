@@ -43,7 +43,8 @@ RUN set -ef; \
             qwen)   set -- "$@" @qwen-code/qwen-code ;; \
             claude) set -- "$@" @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp ;; \
             codex)  set -- "$@" @openai/codex @agentclientprotocol/codex-acp ;; \
-            *) printf 'Unknown harness: %s (choose gemini, qwen, claude, or codex)\n' "$harness" >&2; exit 1 ;; \
+            kilo)   set -- "$@" @kilocode/cli ;; \
+            *) printf 'Unknown harness: %s (choose gemini, qwen, claude, codex, or kilo)\n' "$harness" >&2; exit 1 ;; \
         esac; \
     done; \
     bun add --trust "$@"; \

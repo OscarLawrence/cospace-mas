@@ -5,13 +5,15 @@ import {
   PROTOCOL_VERSION,
   type ActiveSession,
   type McpServer,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
   type SessionId,
   type SessionUpdate,
   type StopReason,
   type Stream,
 } from "@agentclientprotocol/sdk";
 import { resolve } from "node:path";
-import type { AgentCommand } from "./agents.ts";
+import type { AgentCommand, AgentPreset } from "./agents.ts";
 
 type OnUpdate = (update: SessionUpdate) => void;
 export class ModelSelectionError extends Error {}
@@ -35,9 +37,14 @@ type ReconnectedSession = {
 export type AgentSession = ActiveSession | ReconnectedSession;
 export type SessionOptions = {
   env?: Record<string, string | undefined>;
+  args?: string[];
   mcpServers?: McpServer[];
   modeId?: string;
   modelId?: string;
+  harness?: AgentPreset;
+  allowToolCall?: (toolCall: RequestPermissionRequest['toolCall']) => boolean;
+  systemPrompt?: string;
+  sessionMeta?: Record<string, unknown>;
 };
 
 export function agentEnvironment(overrides?: SessionOptions['env']) {
@@ -63,7 +70,7 @@ export async function withAgentSession<T>(
   if (!binary) throw new Error(`Executable not found: ${executable}`);
 
   cwd = resolve(cwd);
-  const agent = Bun.spawn([binary, ...args], {
+  const agent = Bun.spawn([binary, ...args, ...(options.args ?? [])], {
     cwd,
     stdin: "pipe",
     stdout: "pipe",
@@ -101,14 +108,20 @@ async function withAcpSession<T>(
   cwd: string,
   run: (session: AgentSession) => Promise<T>,
   sessionId: SessionId | undefined,
-  { mcpServers = [], modeId, modelId }: SessionOptions,
+  { mcpServers = [], modeId, modelId, harness, allowToolCall, systemPrompt, sessionMeta }: SessionOptions,
 ): Promise<T> {
   let onPromptUpdate: OnUpdate | undefined;
   // Register client-side handlers here. Advertise capabilities only when implemented.
   const app = client({ name: "cospace-mas" })
-    .onRequest(methods.client.session.requestPermission, () => ({
-      outcome: { outcome: "cancelled" },
-    }));
+    .onRequest(methods.client.session.requestPermission, ({ params }): RequestPermissionResponse => {
+      if (allowToolCall?.(params.toolCall)) {
+        const option =
+          params.options.find(({ kind }) => kind === "allow_once") ??
+          params.options.find(({ kind }) => kind === "allow_always");
+        if (option) return { outcome: { outcome: "selected", optionId: option.optionId } };
+      }
+      return { outcome: { outcome: "cancelled" } };
+    });
   if (sessionId !== undefined) {
     app.onNotification(methods.client.session.update, ({ params: notification }) => {
       // Only forward updates during a prompt, not the history replay from session/load.
@@ -121,28 +134,49 @@ async function withAcpSession<T>(
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: {},
     });
-    if (protocolVersion !== PROTOCOL_VERSION) {
+    // Accept numeric protocol versions (e.g., Kilo returns 1) in addition to the SDK string.
+    const normalizedProtocolVersion = typeof protocolVersion === 'number' ? protocolVersion : PROTOCOL_VERSION;
+    if (normalizedProtocolVersion !== PROTOCOL_VERSION) {
       throw new Error(`Unsupported ACP protocol version: ${protocolVersion}`);
     }
 
+    const caps = agentCapabilities?.sessionCapabilities ?? {};
+    const supportsSetMode = 'setMode' in caps;
+    const supportsSetConfigOption = 'setConfigOption' in caps;
+    const requiresExplicitCapability = harness?.name === 'Kilo' || harness?.name === 'Antigravity';
+
     const configureSession = async (sessionId: SessionId) => {
-      if (modeId) await connection.request(methods.agent.session.setMode, { sessionId, modeId });
-      if (modelId) {
+      if (modeId && (supportsSetMode || !requiresExplicitCapability)) {
+        try {
+          await connection.request(methods.agent.session.setMode, { sessionId, modeId });
+        } catch {
+          if (supportsSetMode) throw new Error(`Failed to set mode ${modeId}`);
+        }
+      }
+      if (modelId && (supportsSetConfigOption || !requiresExplicitCapability)) {
         try {
           await connection.request(methods.agent.session.setConfigOption, { sessionId, configId: 'model', value: modelId });
         } catch (cause) {
-          throw new ModelSelectionError(`Could not select model ${modelId}`, { cause });
+          if (supportsSetConfigOption) {
+            throw new ModelSelectionError(`Could not select model ${modelId}`, { cause });
+          }
         }
       }
     };
+    const sessionExtras = {
+      ...(caps.systemPrompt != null && systemPrompt ? {
+        systemPrompt: { mode: 'append' as const, content: [{ type: 'text' as const, text: systemPrompt }] },
+      } : {}),
+      ...(sessionMeta ? { _meta: sessionMeta } : {}),
+    };
     if (sessionId === undefined) {
-      return connection.buildSession({ cwd, mcpServers }).withSession(async (session) => {
+      return connection.buildSession({ cwd, mcpServers, ...sessionExtras }).withSession(async (session) => {
         await configureSession(session.sessionId);
         return run(session);
       });
     }
 
-    const request = { sessionId, cwd, mcpServers };
+    const request = { sessionId, cwd, mcpServers, ...sessionExtras };
     if (agentCapabilities?.sessionCapabilities?.resume != null) {
       await connection.request(methods.agent.session.resume, request);
     } else if (agentCapabilities?.loadSession) {

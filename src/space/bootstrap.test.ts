@@ -3,6 +3,7 @@ import { chmod, cp, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareOpenCode } from '../harness/opencode';
+import { prepareKilo } from '../harness/kilo';
 import { loadSpace, requireDefinition } from './loader';
 import { currentRevision, reloadRevision } from './revisions';
 import { capabilityTools } from './task-contract';
@@ -171,6 +172,46 @@ agents:
 			await expect(loadSpace(cwd)).rejects.toThrow(`${id} is reserved by MAS`);
 			await rm(target, { recursive: true });
 		}
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test('prepareKilo emits KILO_CONFIG_CONTENT with correct schema and baked model/mode', async () => {
+	const cwd = await mkdtemp(join(tmpdir(), 'cospace-kilo-test-'));
+	try {
+		await cp(join(import.meta.dir, '../../.space'), join(cwd, '.space'), { recursive: true });
+		const space = (await currentRevision(cwd))!;
+		const manager = requireDefinition(space.agents, space.manager, 'manager');
+		const reviewer = requireDefinition(space.agents, 'reviewer', 'reviewer');
+		const model = 'openai/test-model';
+
+		const options = prepareKilo(space, reviewer, model);
+		const config = JSON.parse(options.env!.KILO_CONFIG_CONTENT!);
+
+		expect(config.$schema).toBe('https://kilocode.ai/config.json');
+		expect(config.default_agent).toBe('space-reviewer');
+		expect(config.agent['space-reviewer'].model).toBe(model);
+		expect(config.agent['space-manager'].model).toBe(manager.model);
+		expect(config.agent['space-reviewer'].permission['space_delegate']).toBeUndefined();
+		expect(config.agent['space-reviewer'].permission['space_kb-home']).toBeUndefined();
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test('prepareKilo includes MCP server when tools or KB are available', async () => {
+	const cwd = await mkdtemp(join(tmpdir(), 'cospace-kilo-mcp-test-'));
+	try {
+		await cp(join(import.meta.dir, '../../.space'), join(cwd, '.space'), { recursive: true });
+		const space = (await currentRevision(cwd))!;
+		const manager = requireDefinition(space.agents, space.manager, 'manager');
+
+		const options = prepareKilo(space, manager);
+		expect(options.mcpServers).toBeDefined();
+		const mcpServers = options.mcpServers!;
+		expect(mcpServers.length).toBeGreaterThan(0);
+		expect(mcpServers[0]?.name).toBe('space');
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
 	}

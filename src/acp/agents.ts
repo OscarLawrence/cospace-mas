@@ -13,6 +13,16 @@ const presets: AgentPreset[] = [
 		command: ['opencode', 'acp'],
 		authCmd: ['opencode', 'auth', 'login'],
 	},
+	{
+		name: 'Kilo',
+		command: ['kilo', 'acp'],
+		authCmd: ['kilo', 'auth', 'login'],
+	},
+	{
+		name: 'Antigravity',
+		command: ['agy', 'acp'],
+		authCmd: ['agy', 'acp', '--login'],
+	},
 	{ name: 'Gemini CLI', command: ['gemini', '--experimental-acp'] },
 	{ name: 'Qwen Code', command: ['qwen', '--experimental-acp'] },
 	{ name: 'Claude Agent', command: ['claude-agent-acp'] },

@@ -27,12 +27,12 @@ settings, and sessions across restarts and rebuilds. `docker compose down -v`
 removes that volume and its saved login. Dependencies live in a separate volume.
 
 To add other harnesses, set `EXTRA_HARNESSES` to a space-separated list of
-`gemini`, `qwen`, `claude`, and `codex` when building. Claude and Codex include
+`gemini`, `qwen`, `claude`, `codex`, and `kilo` when building. Claude and Codex include
 their standalone CLIs and ACP adapters. Once configured, these optional agents
 can be used with `bun run src/client.ts`.
 
 ```bash
-EXTRA_HARNESSES="gemini codex" docker compose build dev
+EXTRA_HARNESSES="gemini codex kilo" docker compose build dev
 docker compose run --rm dev codex
 ```
 
@@ -102,7 +102,7 @@ curl http://127.0.0.1:3000/ask \
 to resume a session. The manager handles ordinary questions and workflow
 shortcuts in a `.space` workspace. `agentId` is an explicit override for testing
 a team member directly. `acp` optionally selects an installed harness by name;
-`.space` teams currently require `OpenCode`.
+`.space` teams currently require `OpenCode` or `Kilo`.
 
 ### WebSocket: chat
 
@@ -296,6 +296,14 @@ as unknown; the route then relies on declared billing policy. Configure
 subscription overage and hard spending limits with the provider. Routing checks
 apply to team prompts and delegations; they do not cap provider-side spending.
 
+**Next step:** model and quota awareness is the planned follow-up to this
+section — a space that selects routes from measured availability and spend,
+reports its remaining budget to the team, and declares a per-space share of a
+shared subscription that is enforced below the plan's real limit. The design,
+phases, and open decisions are in
+[docs/resource-awareness.md](docs/resource-awareness.md). Nothing there is
+implemented yet; the behaviour above is current.
+
 ### How space tools run
 
 Tool inputs are an object keyed by argument name, with `{ "description": "...", "required": false }`
@@ -309,9 +317,9 @@ manager. It takes `agentId` and `task`, and returns the specialist's response
 using that specialist's own model, skills, and tools. The manager's instructions
 and assigned tools define how it coordinates the team.
 
-MAS validates references and the OpenCode adapter registers native profiles
+MAS validates references and the OpenCode/Kilo adapters register native profiles
 and skills through a per-process config. ACP attaches a stdio MCP server
-exposing the selected member's tools. OpenCode is the current `.space` adapter.
+exposing the selected member's tools. OpenCode and Kilo are the current `.space` adapters.
 
 ### Optional space knowledge base
 

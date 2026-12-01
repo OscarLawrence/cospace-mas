@@ -4,6 +4,8 @@ import { isAbsolute, resolve } from 'node:path';
 import { installedAgentPresets, type AgentPreset } from './acp/agents';
 import { agentEnvironment, untilAborted, withAgentSession } from './acp/session';
 import { prepareOpenCode } from './harness/opencode';
+import { prepareKilo } from './harness/kilo';
+import { prepareAgy } from './harness/agy';
 import { isDelegationTool, requireDefinition, toolsForAgent, type SpaceAgent } from './space/loader';
 import { fallbackRoutes, loadModelPolicy, routeDelegation, UnavailableModel, type Decision } from './space/model-routing';
 import { currentRevision, reloadRevision, type SpaceRevision } from './space/revisions';
@@ -45,6 +47,21 @@ export class MAS {
 
 	constructor(public cwd: string = process.cwd(), private readonly pinnedSpace?: SpaceRevision) {
 		this.availableAcps = installedAgentPresets();
+	}
+
+	private static spaceCapableHarnesses = new Set(['OpenCode', 'Kilo', 'Antigravity']);
+
+	private static prepareForHarness(harness: AgentPreset, space: SpaceRevision, agent: SpaceAgent, model: string, bridge?: ReturnType<typeof openTaskBridge>, workdir?: string) {
+		switch (harness.name) {
+			case 'OpenCode':
+				return prepareOpenCode(space, agent, model, bridge?.config, workdir);
+			case 'Kilo':
+				return prepareKilo(space, agent, model, bridge?.config, workdir);
+			case 'Antigravity':
+				return prepareAgy(space, agent, model, bridge?.config, workdir);
+			default:
+				throw new Error(`No .space adapter for ${harness.name}`);
+		}
 	}
 
 	private resolveAgent(acp: AgentPreset | string | null): AgentPreset {
@@ -100,12 +117,12 @@ export class MAS {
 		);
 		const harness =
 			acp === null
-				? this.availableAcps.find(({ name }) => name === 'OpenCode')
+				? this.availableAcps.find(({ name }) => MAS.spaceCapableHarnesses.has(name))
 				: this.resolveAgent(acp);
-		if (!harness) throw new Error('Install OpenCode to run this .space team');
-		if (harness.name !== 'OpenCode')
+		if (!harness) throw new Error('Install OpenCode, Kilo, or Antigravity to run this .space team');
+		if (!MAS.spaceCapableHarnesses.has(harness.name))
 			throw new Error(`No .space adapter for ${harness.name}`);
-		return { harness, options: prepareOpenCode(space, agent), agent };
+		return { harness, options: undefined, agent };
 	}
 
 	private async runTurn(
@@ -163,7 +180,7 @@ export class MAS {
 				previous = model;
 				let started = false;
 				try {
-					const options = space && agent ? prepareOpenCode(space, agent, routing.model, bridge?.config, workdir) : undefined;
+					const options = space && agent ? { ...MAS.prepareForHarness(harness, space, agent, model, bridge, workdir), harness } : undefined;
 					return await withAgentSession(harness.command, signal, async (session) => ({
 						...await sendPrompt(session, taskContext ? taskPrompt(taskContext, prompt) : prompt, output, signal, () => { started = true; }),
 						sessionId: session.sessionId, routing,
@@ -191,7 +208,7 @@ export class MAS {
 	public async delegate(agentId: string, task: string, route: string | undefined, signal: AbortSignal, output?: TurnOutput, selected?: TaskSnapshot) {
 		const space = this.pinnedSpace;
 		if (!space || agentId === space.manager) throw new Error('Delegate to a specialist, not the manager');
-		const { agent, harness } = this.prepare('OpenCode', space, agentId);
+		const { agent, harness } = this.prepare(null, space, agentId);
 		let workdir: string | undefined;
 		if (selected) {
 			const path = selected.worktree;
@@ -296,7 +313,7 @@ export class MAS {
 			io.info(`Manager workflows: ${[...current.space.commands.keys()].map((id) => `/${id}`).join(', ')}`);
 
 		try {
-			if (harness.name !== 'OpenCode') {
+			if (!MAS.spaceCapableHarnesses.has(harness.name)) {
 				// Other ACP agents may not support resuming between turns.
 				const lifetime = new AbortController();
 				await withAgentSession(harness.command, AbortSignal.any([stop.signal, lifetime.signal]), async (session) => {
@@ -323,9 +340,10 @@ export class MAS {
 			const openSession = async (id?: SessionId) => {
 				const setup = turnDeadline(stop.signal);
 				const { options } = current;
+				const sessionOptions = options ? { ...options as Record<string, unknown>, modelId: undefined, harness } : undefined;
 				try {
 					return await withAgentSession(harness.command, setup.signal, async (session) => session.sessionId,
-						this.cwd, id, options && { ...options, modelId: undefined });
+						this.cwd, id, sessionOptions);
 				} finally { setup.close(); }
 			};
 			sessionId = await openSession(sessionId ?? undefined);
