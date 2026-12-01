@@ -44,6 +44,7 @@ export function agentEnvironment(overrides?: SessionOptions['env']) {
   const env = { ...process.env, ...overrides };
   delete env.MAS_TASK_URL;
   delete env.MAS_TASK_TOKEN;
+  delete env.MAS_TASK_AGENT_TOKEN;
   delete env.MAS_TASK_BRIDGE;
   return env;
 }

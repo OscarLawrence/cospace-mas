@@ -33,7 +33,7 @@ export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown
 		server.registerTool('kb-search', { description: 'Search this space’s documentation and decisions.', inputSchema: z.strictObject({ query: z.string().max(200) }) },
 			async ({ query }, ctx) => reply(await readKb(`/search?${new URLSearchParams({ q: query })}`, ctx.mcpReq.signal)));
 	}
-	for (const tool of toolsForAgent(space, agent)) {
+	for (const tool of bridge?.pilot || agent.taskRole === 'pilot-specialist' ? [] : toolsForAgent(space, agent)) {
 		const { id, description } = tool;
 		if (kbUrl() && kbTools.some(name => name === id)) continue;
 		if (tool.kind === 'builtin') {
@@ -103,6 +103,7 @@ if (import.meta.main) {
 	// This process runs trusted workspace tools, not host API requests. Scrub
 	// ambient credentials even if the stdio entrypoint was launched directly.
 	delete process.env.MAS_TASK_TOKEN;
+	delete process.env.MAS_TASK_AGENT_TOKEN;
 	delete process.env.MAS_TASK_URL;
 	const bridgeConfig = process.env.MAS_TASK_BRIDGE;
 	delete process.env.MAS_TASK_BRIDGE;

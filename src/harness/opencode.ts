@@ -31,7 +31,7 @@ export function prepareOpenCode(space: SpaceRevision, selected: SpaceAgent, mode
 	const taskContext = bridge ? [
 		selected.id === space.manager ? [
 			'When a user requests new work that should be tracked, create a durable task with space_task-create: supply a stable requestKey (reused on retries), a title, a goal, and an array of concrete acceptance criteria. Do not create duplicates for follow-ups on the active task.',
-			'Creation does not select a task. Give the user its UUID and tell them to enter /resume <task UUID> in manager chat. Wait for task selection before delegating work for that task. Reviews are advisory; the host handles human approval and integration.',
+			'Creation does not select a task. Give the user its UUID and tell them to enter /resume <task UUID> in manager chat. Wait for task selection before delegating work for that task. Reviews are advisory; space policy determines who can approve and merge.',
 		].join('\n') : '',
 		selected.id === space.manager && bridge.authoring ? [
 			'Use capability authoring only for a capability task explicitly requested by the user. For a new capability task, create it with space_task-create, then give the user its UUID and wait for them to select it with /resume <task UUID>. Do not reuse an unrelated task.',
@@ -43,6 +43,7 @@ export function prepareOpenCode(space: SpaceRevision, selected: SpaceAgent, mode
 	].filter(Boolean).join('\n') : '';
 	const agents = Object.fromEntries([...space.agents.values()].map((agent) => {
 		const profileModel = agent.id === selected.id ? model : agent.model;
+		const pilot = agent.taskRole === 'pilot-specialist' || (agent.id === selected.id && bridge?.pilot);
 		return [profileId(agent.id), {
 			description: agent.description,
 			...(profileModel && { model: profileModel }),
@@ -54,7 +55,7 @@ export function prepareOpenCode(space: SpaceRevision, selected: SpaceAgent, mode
 					read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
 					skill: { '*': 'deny', ...Object.fromEntries(agent.skills.map((id) => [id, 'allow'])) },
 				}),
-				...Object.fromEntries(toolsForAgent(space, agent).map(({ id }) => [`space_${id}`, 'allow'])),
+				...(!pilot && Object.fromEntries(toolsForAgent(space, agent).map(({ id }) => [`space_${id}`, 'allow']))),
 				...(kb && Object.fromEntries(kbTools.map(id => [`space_${id}`, 'allow']))),
 				...(agent.id === selected.id && Object.fromEntries(taskTools.map(id => [`space_${id}`, 'allow']))),
 			},

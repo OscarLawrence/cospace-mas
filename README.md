@@ -185,7 +185,7 @@ current manager and its delegates keep using their previous revision.
 | Path | Format |
 | --- | --- |
 | `space.yaml` | `version: 1` and the ID of the `manager` agent |
-| `agents/<id>.md` | YAML frontmatter with `description`, optional `model`, `skills`, and `tools`; Markdown instructions |
+| `agents/<id>.md` | YAML frontmatter with `description`, optional `model`, `skills`, `tools`, and optional `taskRole`; Markdown instructions |
 | `skills/<id>/SKILL.md` | YAML frontmatter with `name` matching the folder and `description`; Markdown instructions |
 | `commands/<id>.md` | YAML frontmatter with `description` and suggested `agent`; Markdown prompt for the manager with optional `$ARGUMENTS` |
 | `tools/<id>/tool.json` | Tool manifest with a `description`, `kind`, and inputs for custom tools |
@@ -343,8 +343,19 @@ The `.space` manager gets `space_task-create`, `space_task-list`,
 `space_task-get`, `space_task-checkpoint`, `space_task-propose`, and
 `space_task-review`. Use the latest task `version` for mutations that require
 `expectedVersion`. Review records a verdict and findings for a candidate; it
-does not approve or integrate it. The parent host owns human approval and
-integration. These task tool names are reserved by MAS.
+does not approve or integrate it. The task controller evaluates approval,
+integration, capability activation and policy changes against private authority
+state; it does not read authority from the workspace or candidate. These task
+tool names are reserved by MAS.
+
+A nonmanager agent may declare `taskRole`. `docs-builder` exposes one scoped
+Markdown edit tool, and `candidate-reviewer` exposes exact candidate evidence
+and advisory review. Both omit the KB write tool. A task controller may also
+assign per-task pilot access to a `pilot-specialist`: the bridge then exposes
+only the patch, review, approve or merge tools that the controller grants for
+the selected task. The bridge sends the agent's team ID to the controller and
+reports the controller's decision. This is task-operation authorization, not a
+filesystem sandbox; do not give workspace or shell tools to untrusted agents.
 
 The manager creates typed tasks for new work that needs tracking and reports
 the task UUID. Creation does not switch the conversation to the new task:
@@ -369,6 +380,13 @@ Page reads/writes use `GET`/`PUT /tasks/:id/pages/:slug`. Search uses
 `revision` unchanged as `expectedRevision`. PUT requires a nonblank title of
 at most 200 characters and a nonblank body of at most 32,000 characters. On a
 409, re-read branch status and the existing page before retrying.
+
+Pilot bridges add `GET /tasks/:id/pilot-access` and
+`POST /tasks/:id/patch`. An authorized pilot operator also uses
+`POST /tasks/:id/approve` and `POST /tasks/:id/merge`; these are the same exact
+candidate endpoints as the human operator CLI. Delegated requests carry
+`X-CoSpace-Actor` and an agent credential supplied by the MAS host. The
+controller returns only the tools the selected task's enrollment grants.
 
 For task delegation the host must provision the task branch and report
 `task.worktree` as an absolute directory path **inside the MAS container**;

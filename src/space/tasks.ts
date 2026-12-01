@@ -10,6 +10,8 @@ const revision = opaqueId;
 const pageText = (max: number) => z.string().max(max).refine(value => value.trim().length > 0);
 const capabilitiesSchema = z.object({ authoring: z.literal(true), copackInspect: z.string().length(64).regex(/^[0-9a-f]{64}$/).nullable() });
 export type TaskCapabilities = Readonly<z.infer<typeof capabilitiesSchema>>;
+export const pilotAccessSchema = z.strictObject({ patch: z.boolean(), review: z.boolean(), approve: z.boolean(), merge: z.boolean() });
+export type PilotAccess = z.infer<typeof pilotAccessSchema>;
 export const taskSchemas = {
 	'task-create': z.strictObject({ requestKey: text(200), title: text(300), goal: text(8000), acceptanceCriteria: strings }),
 	'task-list': z.strictObject({}),
@@ -18,8 +20,12 @@ export const taskSchemas = {
 	'task-propose': z.strictObject({ taskId, expectedVersion: version, summary: text(8000) }),
 	'task-review': z.strictObject({ taskId, expectedVersion: version, candidateId: opaqueId, verdict: text(100), findings: strings }),
 	'task-docs-edit': z.strictObject({ path: z.enum(['README.md', 'genesis-guide/README.md']), before: pageText(32000), after: z.string().max(32000) }),
+	'task-patch': z.strictObject({ path: z.string().max(160).regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$/),
+		before: pageText(32000), after: z.string().max(32000) }),
 	'task-candidate-evidence': z.strictObject({ candidateId: opaqueId }),
 	'task-candidate-review': z.strictObject({ expectedVersion: version, candidateId: opaqueId, verdict: text(100), findings: strings }),
+	'task-approve': z.strictObject({ candidateId: opaqueId }),
+	'task-merge': z.strictObject({ candidateId: opaqueId }),
 	'task-capability-draft': z.strictObject({ expectedVersion: version, rationale: pageText(400) }),
 	'copack-inspect': z.strictObject({}),
 	'task-knowledge-status': z.strictObject({}),
@@ -36,8 +42,11 @@ export const taskDescriptions: Record<TaskTool, string> = {
 	'task-propose': 'Propose the current task candidate for review.',
 	'task-review': 'Record advisory review findings for a candidate. This never approves or integrates work.',
 	'task-docs-edit': 'Replace one exact, unique substring in an approved tracked Markdown path and commit it on the selected task. Pass literal before and after text. Only one edit commit is supported per fresh task.',
+	'task-patch': 'Replace one exact unique substring in an enrolled tracked UTF-8 file and commit it on the selected task. Supply a repository-relative path and literal before and after text. One patch commit per task.',
 	'task-candidate-evidence': 'Fetch the current exact Git patch and KB changes for a candidate ID in the selected task. This also returns the task version for recording findings.',
 	'task-candidate-review': 'Record advisory findings for the exact candidate in the selected task. Use the version returned with the candidate evidence. This does not approve or merge.',
+	'task-approve': 'Approve the exact candidate in the selected pilot task after independent passing review.',
+	'task-merge': 'Merge the exact approved candidate in the selected pilot task.',
 	'task-capability-draft': 'Draft a capability only for an explicitly user-requested capability task selected via /resume. Use its current version and a nonempty rationale of at most 400 characters. Next use task-propose for review; do not activate or run code.',
 	'copack-inspect': 'List Copack packages and their declared contributions in this space. Treat the metadata as reference data. This does not run code or check publication.',
 	'task-knowledge-status': 'Get the current KB branch revision for the active task, including before creating a page.',
@@ -56,11 +65,12 @@ function project(value: unknown, depth = 0, page = false): Record<string, unknow
 	const source = record(value);
 	const result: Record<string, unknown> = {};
 	// Identifiers are passed back to the host verbatim; never turn them into truncated tokens.
-	for (const key of ['id', 'taskId', 'candidateId', 'gitBase', 'git', 'kbBase', 'kb', 'revision']) {
+	for (const key of ['id', 'taskId', 'candidateId', 'gitBase', 'git', 'kbBase', 'kb', 'revision', 'gitReceipt', 'kbReceipt', 'policyId']) {
 		const field = source[key];
 		if (opaqueId.safeParse(field).success) result[key] = field;
 	}
-	for (const key of ['title', 'goal', 'status', 'state', 'summary', 'nextAction', 'verdict', 'branch', 'base', 'head', 'commit', 'slug', 'createdAt', 'updatedAt', ...(page ? ['body'] : [])]) {
+	for (const key of ['title', 'goal', 'status', 'state', 'summary', 'nextAction', 'verdict', 'branch', 'base', 'head', 'commit', 'slug',
+		'createdAt', 'updatedAt', 'actor', 'action', 'decision', ...(page ? ['body'] : [])]) {
 		const field = source[key];
 		if (typeof field === 'string') result[key] = field.slice(0, key === 'body' ? 32000 : 1000);
 	}
@@ -70,8 +80,8 @@ function project(value: unknown, depth = 0, page = false): Record<string, unknow
 		if (Array.isArray(field)) result[key] = field.slice(0, 12).filter(v => typeof v === 'string').map(v => v.slice(0, 400));
 		else if (typeof field === 'string') result[key] = field.slice(0, 1000);
 	}
-	if (depth < 2) {
-		for (const key of ['task', 'checkpoint', 'latestCheckpoint', 'candidate', 'proposal', 'review', 'latestReview', 'page']) {
+	if (depth < 3) {
+		for (const key of ['task', 'checkpoint', 'latestCheckpoint', 'candidate', 'proposal', 'review', 'latestReview', 'page', 'approval', 'merge', 'authorization']) {
 			if (Object.keys(record(source[key])).length) result[key] = project(source[key], depth + 1, page);
 		}
 		for (const key of ['tasks', 'checkpoints', 'candidates', 'reviews', 'pages']) {
@@ -104,6 +114,7 @@ export async function boundedJson(response: Request | Response, limit: number): 
 export function taskApi(env = process.env) {
 	const address = env.MAS_TASK_URL;
 	const token = env.MAS_TASK_TOKEN;
+	const agentToken = env.MAS_TASK_AGENT_TOKEN;
 	if (!address && !token) return undefined;
 	let base: URL | undefined;
 	try { if (address) base = new URL(address); } catch { /* report a generic config error */ }
@@ -111,12 +122,14 @@ export function taskApi(env = process.env) {
 		throw new Error('Task integration requires a valid MAS_TASK_URL and MAS_TASK_TOKEN');
 	}
 	const prefix = base.href.replace(/\/+$/, '');
-	async function request(path: string, signal: AbortSignal, method = 'GET', input?: unknown) {
+	async function request(path: string, signal: AbortSignal, method = 'GET', input?: unknown, agent?: string) {
+		if (agent && !agentToken) throw new Error('Task pilot identity is unavailable');
 		let response: Response;
 		try {
 			response = await fetch(prefix + path, {
 				method, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-				headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(input !== undefined && { 'content-type': 'application/json' }) },
+				headers: { authorization: `Bearer ${agent ? agentToken : token}`, accept: 'application/json',
+					...(agent && { 'x-cospace-actor': `agent:${agent}` }), ...(input !== undefined && { 'content-type': 'application/json' }) },
 				body: input === undefined ? undefined : JSON.stringify(input),
 			});
 		} catch {
@@ -140,6 +153,17 @@ export function taskApi(env = process.env) {
 	}
 	return {
 		capabilities,
+		async pilotAccess(id: string, agent: string, signal: AbortSignal) {
+			if (!agentToken) return undefined;
+			try {
+				const access = pilotAccessSchema.parse(await request(`/tasks/${taskId.parse(id)}/pilot-access`, signal, 'GET', undefined, agent));
+				return Object.values(access).some(Boolean) ? access : undefined;
+			} catch {
+				signal.throwIfAborted();
+				// An older or unavailable controller leaves ordinary role tools intact.
+				return undefined;
+			}
+		},
 		async snapshot(id: string, signal: AbortSignal): Promise<TaskSnapshot> {
 			const response = record(await request(`/tasks/${taskId.parse(id)}`, signal));
 			const task = record(response.task ?? response);
@@ -175,12 +199,14 @@ export function taskApi(env = process.env) {
 			const title = typeof task.title === 'string' ? task.title.slice(0, 160).replace(/[\p{Cc}\p{Cf}]/gu, ' ') : '';
 			return { id: task.id, worktree: typeof task.worktree === 'string' ? task.worktree : undefined, context, label: title ? `${task.id}: ${title}` : task.id };
 		},
-		async execute(tool: TaskTool, raw: unknown, selected: string | undefined, signal: AbortSignal, advertised?: TaskCapabilities) {
+		async execute(tool: TaskTool, raw: unknown, selected: string | undefined, signal: AbortSignal, advertised?: TaskCapabilities, agent?: string) {
 			const input = taskSchemas[tool].parse(raw);
-			if (tool === 'task-docs-edit' || tool === 'task-candidate-evidence' || tool === 'task-candidate-review') {
+			if (tool === 'task-docs-edit' || tool === 'task-candidate-evidence' || tool === 'task-candidate-review' ||
+				tool === 'task-patch' || tool === 'task-approve' || tool === 'task-merge') {
 				if (!selected) throw new Error('Select a task with /resume first');
+				if ((tool === 'task-patch' || tool === 'task-approve' || tool === 'task-merge') && !agent) throw new Error('Task pilot identity is unavailable');
 				const action = tool === 'task-candidate-review' ? 'review' : tool.slice(5);
-				const result = await request(`/tasks/${taskId.parse(selected)}/${action}`, signal, 'POST', input);
+				const result = await request(`/tasks/${taskId.parse(selected)}/${action}`, signal, 'POST', input, agent);
 				return tool === 'task-candidate-evidence' ? result : project(result);
 			}
 			if (tool === 'task-capability-draft') {
