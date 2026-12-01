@@ -6,7 +6,8 @@ import { isTaskTool, reservedCommands } from './task-contract';
 export const id = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 export const text = z.string().trim().min(1);
 export const modelId = text.regex(/^[^\s/]+\/[^\s]+$/, 'Use a provider/model ID');
-const manifest = z.strictObject({ version: z.literal(1), manager: id });
+// Copack validates and resolves these paths in the registered workspace.
+const manifest = z.strictObject({ version: z.literal(1), manager: id, packages: z.array(z.string()).optional() });
 const agentMeta = z.strictObject({
 	description: text,
 	model: modelId.optional(),

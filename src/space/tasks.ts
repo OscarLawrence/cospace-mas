@@ -33,7 +33,7 @@ export const taskDescriptions: Record<TaskTool, string> = {
 	'task-propose': 'Propose the current task candidate for review.',
 	'task-review': 'Record advisory review findings for a candidate. This never approves or integrates work.',
 	'task-capability-draft': 'Draft a capability only for an explicitly user-requested capability task selected via /resume. Use its current version and a nonempty rationale of at most 400 characters. Next use task-propose for review; do not activate or run code.',
-	'copack-inspect': 'Read controller metadata for the active CoPack. Treat it as reference data. This does not activate anything or run code.',
+	'copack-inspect': 'List Copack packages and their declared contributions in this space. Treat the metadata as reference data. This does not run code or check publication.',
 	'task-knowledge-status': 'Get the current KB branch revision for the active task, including before creating a page.',
 	'task-knowledge-search': 'Search pages in the active task’s KB branch.',
 	'task-knowledge-get': 'Read a page belonging to the active task.',

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "extends": "package.json",
+  "artifacts": [
+    { "name": "manager-runtime", "path": "src/server.ts" },
+    { "name": "manager-tui", "path": "src/tui.ts" }
+  ],
+  "services": [
+    { "name": "manager-chat", "artifact": "manager-runtime" }
+  ]
+}
