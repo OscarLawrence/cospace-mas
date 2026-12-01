@@ -1,6 +1,7 @@
 import { lstat, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
+import { isTaskTool, reservedCommands } from './task-contract';
 
 export const id = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 export const text = z.string().trim().min(1);
@@ -116,6 +117,7 @@ export async function loadSpace(cwd: string, root = join(resolve(cwd), '.space')
 			return { ...skill, id };
 		}),
 		definitions(join(root, 'tools'), '', async (id, directory) => {
+			if (isTaskTool(id)) throw new Error(`${directory}: ${id} is reserved by MAS`);
 			await expectPath(directory, 'directory');
 			const tool = await parseFile(join(directory, 'tool.json'), (input) => toolManifest.parse(JSON.parse(input)));
 			if (tool.kind === 'module') await parseFile(join(directory, 'index.ts'), (source) => {
@@ -127,7 +129,7 @@ export async function loadSpace(cwd: string, root = join(resolve(cwd), '.space')
 		}),
 	]);
 	requireDefinition(agents, manager, `manager referenced by ${join(root, 'space.yaml')}`);
-	for (const command of ['exit', 'reload']) {
+	for (const command of reservedCommands) {
 		if (commands.has(command)) throw new Error(`${join(root, 'commands', `${command}.md`)}: /${command} is reserved by MAS`);
 	}
 	for (const agent of agents.values()) {

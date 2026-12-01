@@ -14,6 +14,20 @@ import { resolve } from "node:path";
 import type { AgentCommand } from "./agents.ts";
 
 type OnUpdate = (update: SessionUpdate) => void;
+export class ModelSelectionError extends Error {}
+
+/** Bound even a request whose transport never answers or closes. */
+export async function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  const { promise, reject } = Promise.withResolvers<never>();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([promise, run()]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
 type ReconnectedSession = {
   sessionId: SessionId;
   runPrompt: (prompt: string, onUpdate: OnUpdate) => Promise<StopReason>;
@@ -25,6 +39,14 @@ export type SessionOptions = {
   modeId?: string;
   modelId?: string;
 };
+
+export function agentEnvironment(overrides?: SessionOptions['env']) {
+  const env = { ...process.env, ...overrides };
+  delete env.MAS_TASK_URL;
+  delete env.MAS_TASK_TOKEN;
+  delete env.MAS_TASK_BRIDGE;
+  return env;
+}
 
 /** Own the stdio transport and child process for the duration of a session. */
 export async function withAgentSession<T>(
@@ -45,8 +67,7 @@ export async function withAgentSession<T>(
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
-    signal,
-    env: options.env ? { ...process.env, ...options.env } : undefined,
+    env: agentEnvironment(options.env),
   });
 
   try {
@@ -61,10 +82,15 @@ export async function withAgentSession<T>(
       preventCancel: true,
     });
 
-    return await withAcpSession(ndJsonStream(stdin, stdout), cwd, run, sessionId, options);
+    return await untilAborted(signal, () => withAcpSession(ndJsonStream(stdin, stdout), cwd, (session) => {
+      signal.throwIfAborted();
+      return run(session);
+    }, sessionId, options));
   } finally {
     agent.kill();
+    const force = setTimeout(() => agent.kill('SIGKILL'), 500);
     await agent.exited;
+    clearTimeout(force);
   }
 }
 
@@ -104,7 +130,7 @@ async function withAcpSession<T>(
         try {
           await connection.request(methods.agent.session.setConfigOption, { sessionId, configId: 'model', value: modelId });
         } catch (cause) {
-          throw new Error(`Could not select model ${modelId}: ${cause instanceof Error ? cause.message : cause}`, { cause });
+          throw new ModelSelectionError(`Could not select model ${modelId}`, { cause });
         }
       }
     };

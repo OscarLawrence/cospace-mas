@@ -5,16 +5,26 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { MAS } from '../main';
 import { kbSlug, kbTools, kbUrl, readKb } from './kb';
+import { delegationStatusPrefix, failureMessage } from '../turn';
 import { assignTool, assignToolInput, createDefinition, createInput, createTool, createToolInput, inspectSpace, updateAgent, updateAgentInput } from './bootstrap';
-import { id as definitionId, requireDefinition, text, toolsForAgent, type SpaceAgent } from './loader';
+import { requireDefinition, toolsForAgent, type SpaceAgent } from './loader';
 import { loadModelPolicy, modelAccess } from './model-routing';
 import { currentRevision, readRevision, type SpaceRevision } from './revisions';
+import { availableTaskTools, callTaskBridge, delegationInput, taskBridgeSchema, type TaskBridge } from './task-bridge';
+import { taskDescriptions, taskSchemas } from './tasks';
 
-export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown?: AbortSignal) {
+export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown?: AbortSignal, bridge?: TaskBridge, workdir = space.cwd) {
 	const server = new McpServer({ name: 'space', version: '1.0.0' }, { capabilities: { tools: {} } });
 	const reply = (value: unknown) => ({
 		content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '' }],
 	});
+	const toolSignal = (signal: AbortSignal) => shutdown ? AbortSignal.any([signal, shutdown]) : signal;
+	if (bridge) for (const name of availableTaskTools(agent.id === space.manager, bridge.selected)) {
+		server.registerTool(name, { description: taskDescriptions[name], inputSchema: taskSchemas[name] }, async (input: unknown, ctx: { mcpReq: { signal: AbortSignal } }) => {
+			try { return reply(await callTaskBridge(bridge, name, input, toolSignal(ctx.mcpReq.signal))); }
+			catch (error) { return { ...reply(failureMessage(error)), isError: true }; }
+		});
+	}
 	if (kbUrl()) {
 		server.registerTool('kb-home', { description: 'Open the home page of this space’s knowledge base.', inputSchema: z.strictObject({}) },
 			async (_input, ctx) => reply(await readKb('/pages/home', ctx.mcpReq.signal)));
@@ -39,13 +49,33 @@ export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown
 				server.registerTool(id, { description, inputSchema: z.object({}) }, async (_input, ctx) =>
 					reply(await modelAccess(await loadModelPolicy(), ctx.mcpReq.signal)));
 			} else if (tool.handler === 'delegate') {
-				const inputSchema = z.strictObject({ agentId: definitionId, task: text,
-					route: definitionId.optional().describe('Approved one-run model route alias, or auto if enabled. Omit to use the agent default.'),
-				});
-				server.registerTool(id, { description, inputSchema }, async ({ agentId, task, route }, ctx) => {
-					const signals = [ctx.mcpReq.signal, AbortSignal.timeout(90_000)];
-					if (shutdown) signals.push(shutdown);
-					return reply(await new MAS(space.cwd, space).delegate(agentId, task, route, AbortSignal.any(signals)));
+				server.registerTool(id, { description, inputSchema: delegationInput }, async ({ agentId, task, route }, ctx) => {
+					const signal = toolSignal(ctx.mcpReq.signal);
+					const modelEvents: { type: 'info' | 'error'; message: string }[] = [];
+					const delegationReply = (value: unknown) => ({ content: [
+						// OpenCode joins these blocks, then may truncate long tool output.
+						...(modelEvents.length ? reply(`${delegationStatusPrefix}${JSON.stringify(modelEvents)}`).content : []),
+						...reply(value).content,
+					] });
+					try {
+						if (bridge?.delegation) {
+							const remote = await callTaskBridge(bridge, 'delegate', { agentId, task, route }, signal) as {
+								result?: unknown; info: string[]; error?: string;
+							};
+							modelEvents.push(...remote.info.map(message => ({ type: 'info' as const, message })));
+							if (remote.error) throw new Error(remote.error);
+							return delegationReply(remote.result);
+						}
+						const result = await new MAS(space.cwd, space).delegate(agentId, task, route, signal, {
+							chunk() {}, end() {}, info: (message) => modelEvents.push({ type: 'info', message }),
+						});
+						return delegationReply(result);
+					} catch (error) {
+						signal.throwIfAborted();
+						const message = failureMessage(error);
+						modelEvents.push({ type: 'error', message });
+						return { ...delegationReply({ agentId, error: message }), isError: true };
+					}
 				});
 			} else {
 				server.registerTool(id, { description, inputSchema: createInput }, async (input) => reply(await createDefinition(space.cwd, input)));
@@ -63,20 +93,28 @@ export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown
 			}
 			const { default: run } = await import(pathToFileURL(join(tool.directory, 'index.ts')).href);
 			if (typeof run !== 'function') throw new Error(`Tool ${id} must export a default function`);
-			return reply(await run(input, { cwd: space.cwd }));
+			return reply(await run(input, { cwd: workdir }));
 		});
 	}
 	return server;
 }
 
 if (import.meta.main) {
-	const [cwd, agentId, revision] = Bun.argv.slice(2);
+	// This process runs trusted workspace tools, not host API requests. Scrub
+	// ambient credentials even if the stdio entrypoint was launched directly.
+	delete process.env.MAS_TASK_TOKEN;
+	delete process.env.MAS_TASK_URL;
+	const bridgeConfig = process.env.MAS_TASK_BRIDGE;
+	delete process.env.MAS_TASK_BRIDGE;
+	const [cwd, agentId, revision, workdir] = Bun.argv.slice(2);
 	if (!cwd || !agentId) throw new Error('Usage: bun src/space/mcp.ts <workspace> <agent-id> [revision]');
 	const space = revision === undefined ? await currentRevision(cwd) : await readRevision(cwd, revision);
 	if (!space) throw new Error(`No .space team in ${cwd}`);
 	const agent = requireDefinition(space.agents, agentId, 'agent');
 	const shutdown = new AbortController();
-	const server = serveStdio(() => spaceMcpServer(space, agent, shutdown.signal));
+	const bridge = bridgeConfig ? taskBridgeSchema.parse(JSON.parse(bridgeConfig)) : undefined;
+	if (workdir) process.chdir(workdir);
+	const server = serveStdio(() => spaceMcpServer(space, agent, shutdown.signal, bridge, workdir));
 	const close = () => {
 		shutdown.abort();
 		void server.close();

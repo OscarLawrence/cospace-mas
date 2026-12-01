@@ -1,0 +1,61 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
+import { id, text } from './loader';
+import { knowledgeTaskTools, managerTaskTools } from './task-contract';
+import { boundedJson, type TaskApi, type TaskTool } from './tasks';
+
+export const delegationInput = z.strictObject({ agentId: id, task: text,
+	route: id.optional().describe('Approved one-run model route alias, or auto if enabled. Omit to use the agent default.'),
+});
+type Delegate = (input: z.infer<typeof delegationInput>, signal: AbortSignal) => Promise<unknown>;
+export type TaskBridge = { url: string; key: string; selected: boolean; delegation: boolean };
+export const taskBridgeSchema = z.strictObject({ url: z.url(), key: z.string(), selected: z.boolean(), delegation: z.boolean() });
+export function availableTaskTools(manager: boolean, selected: boolean): TaskTool[] {
+	return [...(manager ? managerTaskTools : []), ...(selected ? knowledgeTaskTools : [])];
+}
+
+/** Keep host credentials in MAS. The stdio child receives only a turn-local,
+ * loopback capability whose tool allowlist and task selection are fixed here. */
+export function openTaskBridge(api: TaskApi, manager: boolean, selected: string | undefined, signal: AbortSignal, delegate?: Delegate) {
+	// Leave room for JSON escaping a full 32,000-character Markdown body.
+	const bodyLimit = 256 * 1024;
+	const key = randomBytes(32).toString('hex');
+	const secret = Buffer.from(`Bearer ${key}`);
+	const allowed = new Set<string>(availableTaskTools(manager, selected !== undefined));
+	const lifetime = new AbortController();
+	const server = Bun.serve({
+		hostname: '127.0.0.1', port: 0, maxRequestBodySize: bodyLimit, idleTimeout: 0,
+		async fetch(req) {
+			const auth = Buffer.from(req.headers.get('authorization') ?? '');
+			if (req.method !== 'POST' || auth.length !== secret.length || !timingSafeEqual(auth, secret)) return new Response(null, { status: 404 });
+			const tool = new URL(req.url).pathname.slice(1);
+			if (!allowed.has(tool) && !(delegate && tool === 'delegate')) return new Response(null, { status: 404 });
+			const stop = AbortSignal.any([signal, req.signal, lifetime.signal]);
+			try {
+				stop.throwIfAborted();
+				const input = await boundedJson(req, bodyLimit);
+				const value = delegate && tool === 'delegate'
+					? await delegate(delegationInput.parse(input), stop)
+					: await api.execute(tool as TaskTool, input, selected, stop);
+				return Response.json({ value });
+			} catch (error) {
+				return Response.json({ error: stop.aborted ? 'Task tool cancelled' : error instanceof z.ZodError ? 'Invalid task tool input' : error instanceof Error ? error.message : 'Task tool failed' });
+			}
+		},
+	});
+	return {
+		config: { url: server.url.href, key, selected: selected !== undefined, delegation: !!delegate },
+		close: () => { lifetime.abort(); return server.stop(true); },
+	};
+}
+
+export async function callTaskBridge(bridge: TaskBridge, tool: string, input: unknown, signal: AbortSignal) {
+	const response = await fetch(new URL(tool, bridge.url), {
+		method: 'POST', redirect: 'error', signal,
+		headers: { authorization: `Bearer ${bridge.key}`, 'content-type': 'application/json' }, body: JSON.stringify(input),
+	}).catch(() => { signal.throwIfAborted(); throw new Error('Task tool connection closed'); });
+	if (!response.ok) throw new Error('Task tool unavailable');
+	const result = await response.json() as { value?: unknown; error?: string };
+	if (result.error) throw new Error(result.error);
+	return result.value;
+}

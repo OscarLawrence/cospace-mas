@@ -13,6 +13,9 @@ services:
       MAS_PORT: "3000"
       MAS_TUI_IN_CONTAINER: "1"
       MAS_MODEL_POLICY: "${MAS_MODEL_POLICY:-}"
+      MAS_TURN_TIMEOUT_MS: "${MAS_TURN_TIMEOUT_MS:-}"
+      MAS_TASK_URL: "${MAS_TASK_URL:-}"
+      MAS_TASK_TOKEN: "${MAS_TASK_TOKEN:-}"
     ports:
       - "127.0.0.1:${MAS_PORT:-3000}:3000"
     stdin_open: true

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseModelPolicy, routeDelegation } from './model-routing';
+import { fallbackRoutes, parseModelPolicy, routeDelegation } from './model-routing';
 import { claudeSnapshot, codexSnapshot, readSubscription } from './subscriptions';
 
 const input = { agentId: 'reviewer', model: 'local/normal', task: 'Review the architecture.' };
@@ -31,6 +31,12 @@ test('routing preserves the agent default, records shadow choices, and rejects p
 	expect(() => parseModelPolicy({ ...settings, routes: { ...settings.routes, wrong: { connection: 'plan', model: 'api/deep' } } })).toThrow('provider ID');
 });
 
+test('fallback policy rejects unknown aliases and limits lists to three routes', () => {
+	const parse = (fallbacks: string[]) => parseModelPolicy({ ...settings, agents: { reviewer: { fallbacks } } });
+	expect(() => parse(['unapproved'])).toThrow('Unknown model route: unapproved');
+	expect(() => parse(['standard', 'deep', 'metered', 'standard'])).toThrow();
+});
+
 test('autos reserve fresh subscription headroom; explicit routes stop at exhaustion', async () => {
 	const cwd = await mkdtemp(join(tmpdir(), 'mas-quota-'));
 	try {
@@ -38,7 +44,8 @@ test('autos reserve fresh subscription headroom; explicit routes stop at exhaust
 		const telemetry = { kind: 'claude-statusline' as const, file };
 		const policy = parseModelPolicy({ ...settings, auto: 'on', connections: {
 			...settings.connections, plan: { ...settings.connections.plan, telemetry, autoReservePercent: 20 },
-		} });
+		}, agents: { reviewer: { deep: 'deep', fallbacks: ['deep'] } } });
+		const fallback = fallbackRoutes(policy, 'reviewer', new AbortController().signal)[0]!;
 		const now = Math.floor(Date.now() / 1000);
 		const writeUsage = (usedPercent: number, observedAt = now) => Bun.write(file, JSON.stringify(claudeSnapshot({
 			rate_limits: { five_hour: { used_percentage: usedPercent, resets_at: now + 600 } }, transcript_path: 'not relevant',
@@ -46,10 +53,12 @@ test('autos reserve fresh subscription headroom; explicit routes stop at exhaust
 		await writeUsage(85);
 		expect(await routeDelegation(policy, { ...input, route: 'auto' })).toMatchObject({ model: 'local/normal' });
 		expect(await routeDelegation(policy, { ...input, route: 'deep' })).toMatchObject({ model: 'plan/advanced' });
+		await expect(fallback.check()).rejects.toThrow('automatic routing reserve');
 		await writeUsage(100);
 		await expect(routeDelegation(policy, { ...input, route: 'deep' })).rejects.toThrow('exhausted');
 		await writeUsage(100, now - 1800);
 		expect(await readSubscription(telemetry)).toMatchObject({ quota: 'unknown', observedAt: now - 1800 });
+		expect(await fallback.check()).toMatchObject({ model: 'plan/advanced' });
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
 	}

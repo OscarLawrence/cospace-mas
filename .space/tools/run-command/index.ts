@@ -7,6 +7,8 @@ export default async function runCommand(
 
 	const result = Bun.spawnSync(['bash', '-lc', command], {
 		cwd,
+		// Bun's default spawn environment can retain values cleared at MCP startup.
+		env: { ...process.env },
 		stdout: 'pipe',
 		stderr: 'pipe',
 	});

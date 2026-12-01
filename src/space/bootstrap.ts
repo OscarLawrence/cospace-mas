@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
+import { isTaskTool, reservedCommands } from './task-contract';
 import { exchangeDraft, withDraftLock } from './draft-fs';
 import { expectPath, id, isDelegationTool, modelId, requireDefinition, text, toolInputs, toolsForAgent, type Space, type SpaceAgent } from './loader';
 import { copyRegularTree, validateDraft, withDraftStage } from './revisions';
@@ -40,6 +41,7 @@ export const updateAgentInput = z.strictObject({
 export const assignToolInput = z.strictObject({ agentId: id, toolId: id });
 
 export function createTool(cwd: string, { inputsJson, ...input }: z.output<typeof createToolInput>) {
+	if (isTaskTool(input.id)) throw new Error(`${input.id} is reserved by MAS`);
 	let parsed: unknown = {};
 	if (inputsJson !== undefined) {
 		try {
@@ -144,7 +146,7 @@ async function createInDraft(space: Space, value: z.output<typeof createInput>) 
 	} else if (kind === 'command') {
 		const agent = value.agent ?? space.manager;
 		requireDefinition(space.agents, agent, 'agent');
-		if (id === 'exit' || id === 'reload') throw new Error(`/${id} is reserved by MAS`);
+		if (reservedCommands.includes(id)) throw new Error(`/${id} is reserved by MAS`);
 		path = join(await directory(space, 'commands'), `${id}.md`);
 		await writeFile(path, markdown({ description, agent }, body), { flag: 'wx' });
 	} else {

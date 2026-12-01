@@ -17,7 +17,9 @@ const policySchema = z.strictObject({
 		autoReservePercent: z.number().min(0).max(100).default(0),
 	})),
 	routes: z.record(id, z.strictObject({ connection: id, model: modelId })),
-	agents: z.record(id, z.strictObject({ fast: id.optional(), deep: id.optional() })).default({}),
+	agents: z.record(id, z.strictObject({
+		fast: id.optional(), deep: id.optional(), fallbacks: z.array(id).max(3).default([]),
+	})).default({}),
 });
 
 type Policy = z.infer<typeof policySchema>;
@@ -34,7 +36,7 @@ export function parseModelPolicy(input: unknown): Policy {
 			throw new Error(`Route ${alias} must use its connection's OpenCode provider ID`);
 		}
 	}
-	for (const alias of [policy.defaultRoute, ...Object.values(policy.agents).flatMap(({ fast, deep }) => [fast, deep])]) {
+	for (const alias of [policy.defaultRoute, ...Object.values(policy.agents).flatMap(({ fast, deep, fallbacks }) => [fast, deep, ...fallbacks])]) {
 		if (alias !== undefined && !own(policy.routes, alias)) throw new Error(`Unknown model route: ${alias}`);
 	}
 	return policy;
@@ -74,13 +76,48 @@ export function classifyTask(task: string): 'fast' | 'deep' | undefined {
 	if (task.length <= 350 && /^\s*(?:summari[sz]e|list|format|rename|extract|sort|count)\b/i.test(task)) return 'fast';
 }
 
-type Decision = {
+export type Decision = {
 	model?: string;
 	route?: string;
 	connection?: string;
 	reason: string;
 	shadow?: { route: string; model: string; tier: 'fast' | 'deep' };
 };
+
+export class UnavailableModel extends Error {}
+
+function routeAvailability(policy: Policy, signal?: AbortSignal) {
+	const reads = new Map<string, Promise<Subscription>>();
+	return async (route: Route, automatic = false) => {
+		signal?.throwIfAborted();
+		const connection = policy.connections[route.connection]!;
+		if (!policy.allowMetered && (connection.billing === 'metered' || connection.billing === 'unknown')) return 'billing policy blocks this connection';
+		if (!connection.telemetry) return;
+		const read = reads.get(route.connection) ?? subscribe(policy, route.connection, signal);
+		reads.set(route.connection, read);
+		const { quota } = await read;
+		signal?.throwIfAborted();
+		if (quota === 'unknown') return;
+		const windows = quota.filter(({ bucket }) => connection.telemetry?.kind === 'claude-statusline' || bucket === (connection.quotaBucket ?? 'codex'));
+		if (windows.some(({ usedPercent }) => usedPercent >= 100)) return 'reported subscription allowance is exhausted';
+		if (automatic && windows.some(({ usedPercent }) => 100 - usedPercent < connection.autoReservePercent)) return 'reported allowance is below the automatic routing reserve';
+	};
+}
+
+export function fallbackRoutes(policy: Policy | undefined, agentId: string, signal: AbortSignal) {
+	if (!policy) return [];
+	return (own(policy.agents, agentId)?.fallbacks ?? []).map((alias) => {
+		const route = policy.routes[alias]!;
+		return {
+			model: route.model,
+			async check(): Promise<Decision> {
+				const problem = await routeAvailability(policy, signal)(route, true);
+				if (problem) throw new UnavailableModel(`Fallback route ${alias}: ${problem}`);
+				return { model: route.model, route: alias, connection: route.connection, reason: 'configured fallback' };
+			},
+		};
+	});
+}
 
 export async function routeDelegation(
 	policy: Policy | undefined,
@@ -91,20 +128,7 @@ export async function routeDelegation(
 		if (input.route) throw new Error('Model overrides require MAS_MODEL_POLICY');
 		return { model: input.model, reason: input.model ? 'agent default' : 'harness default' };
 	}
-	const reads = new Map<string, Promise<Subscription>>();
-	async function unavailable(route: Route, automatic = false) {
-		const connection = policy!.connections[route.connection]!;
-		if (!policy!.allowMetered && (connection.billing === 'metered' || connection.billing === 'unknown')) return 'billing policy blocks this connection';
-		if (!connection.telemetry) return;
-		const read = reads.get(route.connection) ?? subscribe(policy!, route.connection, signal);
-		reads.set(route.connection, read);
-		const { quota } = await read;
-		signal?.throwIfAborted();
-		if (quota === 'unknown') return;
-		const windows = quota.filter(({ bucket }) => connection.telemetry?.kind === 'claude-statusline' || bucket === (connection.quotaBucket ?? 'codex'));
-		if (windows.some(({ usedPercent }) => usedPercent >= 100)) return 'reported subscription allowance is exhausted';
-		if (automatic && windows.some(({ usedPercent }) => 100 - usedPercent < connection.autoReservePercent)) return 'reported allowance is below the automatic routing reserve';
-	}
+	const unavailable = routeAvailability(policy, signal);
 	const decision = (alias: string, route: Route, reason: string) => ({ model: route.model, route: alias, connection: route.connection, reason });
 	if (input.route && input.route !== 'auto') {
 		const route = own(policy.routes, input.route);
@@ -135,6 +159,6 @@ export async function routeDelegation(
 	if (!defaultAlias) throw new Error('No approved default model route for this agent');
 	const route = policy.routes[defaultAlias]!;
 	const problem = await unavailable(route);
-	if (problem) throw new Error(`Default model route ${defaultAlias}: ${problem}`);
+	if (problem) throw new UnavailableModel(`Default model route ${defaultAlias}: ${problem}`);
 	return { ...decision(defaultAlias, route, reason), ...(shadow && { shadow }) };
 }

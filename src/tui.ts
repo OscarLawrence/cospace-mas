@@ -73,6 +73,7 @@ export function mountChat(renderer: CliRenderer, endpoint: URL, options: ChatOpt
 				reply.content = replyText;
 				break;
 			case 'done':
+				if (!reply && event.stopReason === 'end_turn') append('Turn finished without assistant text.', colors.muted);
 				reply = undefined;
 				if (event.stopReason !== 'end_turn') append(`Turn ended: ${event.stopReason}`, colors.muted);
 				break;
@@ -127,7 +128,7 @@ export function mountChat(renderer: CliRenderer, endpoint: URL, options: ChatOpt
 		switch (question) {
 			case '/exit': renderer.destroy(); return;
 			case '/help':
-				append(`Client commands: ${commands}\nUse /auth for OpenCode login. Workflow shortcuts like /team ask the manager. Use /reload to apply team changes.`, colors.muted);
+				append(`Client commands: ${commands}\nUse /auth for OpenCode login, /resume <task UUID> to start a fresh chat for a task, or /reload to apply team changes. Workflow shortcuts like /team ask the manager.`, colors.muted);
 				break;
 			case '/auth':
 				if (!login) append('/auth is available for the local Compose MAS with OpenCode.', colors.muted);

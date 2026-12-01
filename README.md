@@ -197,15 +197,16 @@ inventory. Verify access with a short prompt using your own login: a model
 listed by `opencode models` isn't necessarily available to that account. For a
 different provider, set `model: provider/model` in each agent's frontmatter to
 an available equivalent. If using `MAS_MODEL_POLICY`, approve the models used by
-delegates in that policy too. Type `/reload` to activate model changes.
+the manager and specialists in that policy too. Type `/reload` to activate changes
+to agent definitions.
 
-### Subscription-aware delegation
+### Model policy and fallbacks
 
 Set `MAS_MODEL_POLICY` to the absolute path of an operator-managed YAML file to
-enable model routing for `space_delegate`. Put it outside the agent workspace.
+enable model routing for team chat and `space_delegate`. Put it outside the agent workspace.
 With Compose, put it in the `dev-home` volume and set `MAS_MODEL_POLICY` to its
 container path (e.g. `/home/dev/model-policy.yaml`) before starting `dev`.
-Without this setting, ordinary delegations use the existing agent or harness default.
+Without this setting, MAS uses the agent or harness default and does not switch models.
 
 Example policy (replace the provider and model IDs with ones available to your
 OpenCode login):
@@ -223,15 +224,22 @@ connections:
     telemetry:
       kind: codex
       home: /home/dev/.codex    # the same ChatGPT account as the OpenCode login
+  backup:
+    provider: opencode
+    billing: free              # verify billing for your specific account and model
 routes:
   fast: { connection: chatgpt, model: openai/YOUR_FAST_MODEL }
   deep: { connection: chatgpt, model: openai/YOUR_DEEP_MODEL }
+  backup: { connection: backup, model: opencode/YOUR_FREE_MODEL }
 agents:
-  reviewer: { fast: fast, deep: deep }
+  manager: { fallbacks: [fast, backup] }
+  builder: { fallbacks: [backup] }
+  reviewer: { fast: fast, deep: deep, fallbacks: [backup] }
 ```
 
 - **Default:** Omit `route`. With a policy configured, the agent's `model:`
   must match an approved route. If it has no `model:`, MAS uses `defaultRoute`.
+  For the seed team, add routes for both configured model IDs before enabling the policy.
 - **Override:** Pass `route: "deep"` (or another approved alias) alongside
   `agentId` and `task`. It applies to one delegation. If the route is blocked,
   the tool returns the reason.
@@ -241,6 +249,27 @@ agents:
   `shadow` keeps the default and returns the proposed selection in
   `routing.shadow`; `on` applies it. The tool result includes the selected
   model and a routing reason.
+- **Fallback:** Set up to three ordered route aliases per agent in `fallbacks`.
+  This works independently of `auto`. MAS skips models it already attempted and
+  checks billing, known quota exhaustion, and `autoReservePercent` before each
+  fallback. A blocked default, rejected model selection, or provider failure
+  before any reply or tool call can trigger a switch. An explicitly requested
+  override that fails its policy check is rejected. A refusal or cancellation is
+  never retried. A switch applies to that turn only, using the same conversation
+  for manager chat and the same validated team revision for the turn and its delegates.
+
+The TUI shows switches and final turn failures. Specialist switches and failures
+are shown when the delegation tool reports back. MAS does not replay a prompt
+once the harness reports reply content or a tool call, or when a timeout leaves
+the outcome uncertain. The OpenCode chat can accept a new message after a failed
+turn; Esc still cancels the running turn and disconnects the TUI.
+
+`MAS_TURN_TIMEOUT_MS` defaults to `120000` (120 seconds); set it on the MAS server
+to an integer from `1` to `600000`. The budget covers model selection, harness
+startup, and all attempts for a turn. REST `/ask` also has a 120-second request
+limit. OpenCode 1.19.6 translates provider errors on the assistant message into
+`session/prompt` JSON-RPC errors; MAS handles those directly. If OpenCode keeps
+retrying internally or never answers ACP, the deadline ends the turn.
 
 `model-curator` can call `space_model-access` to see aliases, declared billing,
 and sanitized quota windows. Reload the space to make this tool available in
@@ -265,8 +294,7 @@ connections without live telemetry, omit `telemetry` and optionally declare
 `plan`. Missing, stale (over 15 minutes old), and expired quota data is reported
 as unknown; the route then relies on declared billing policy. Configure
 subscription overage and hard spending limits with the provider. Routing checks
-apply to delegations; they do not cap provider-side spending or govern direct
-manager or specialist chat sessions.
+apply to team prompts and delegations; they do not cap provider-side spending.
 
 ### How space tools run
 
@@ -298,6 +326,61 @@ pages, pin reads to a revision, or record a Git review workflow there.
 The sibling CoSpace Docker smoke test uses scripted ACP to call the real MCP
 handlers and database. It does not establish that a live model will choose the
 right tool or cite a page correctly.
+
+### Durable tasks (optional)
+
+Set `MAS_TASK_URL` to the trusted CoSpace task API base URL (including any path
+prefix), and supply `MAS_TASK_TOKEN` to the MAS server process. Use HTTPS if the
+API crosses an untrusted network. Do not put the token in the model provider,
+TUI, `.env` files readable from the workspace, or agent workspace configuration.
+MAS sends the token only as an HTTP Bearer credential to the configured task
+API and does not follow redirects.
+MAS strips task credentials from spawned ACP environments; the MCP entrypoint
+also clears them before loading workspace tools. This is not a sandbox for
+untrusted local code running under the same OS identity as MAS.
+
+The `.space` manager gets `space_task-create`, `space_task-list`,
+`space_task-get`, `space_task-checkpoint`, `space_task-propose`, and
+`space_task-review`. Use the latest task `version` for mutations that require
+`expectedVersion`. Review records a verdict and findings for a candidate; it
+does not approve or integrate it. The parent host owns human approval and
+integration. These task tool names are reserved by MAS.
+
+The manager creates typed tasks for new work that needs tracking and reports
+the task UUID. Creation does not switch the conversation to the new task:
+enter `/resume <task UUID>` in manager chat before asking the manager to
+delegate work on it. MAS reports the selected task and includes a bounded
+snapshot in the first turn of a fresh ACP conversation. Selection scopes
+`space_task-knowledge-status`, `space_task-knowledge-search`,
+`space_task-knowledge-get`, and `space_task-knowledge-put` for the manager and
+delegated specialists; none takes a task ID. Use `/new` to start without a task.
+Reconnecting with the same ACP session ID restores task selection while the
+same MAS server instance is running; after a server restart, use `/resume` again.
+
+**Host contract:** `GET /tasks` returns `{tasks}`. `GET /tasks/:id` returns
+`{task}` with the matching UUID in `task.id` and the current `version` (an
+unwrapped task is also accepted). Creation and task mutations send JSON to
+`POST /tasks`, `POST /tasks/:id/checkpoint`, `POST /tasks/:id/propose`, and
+`POST /tasks/:id/review`. Review sends `expectedVersion`, `candidateId`,
+`verdict` (a host-validated string), and `findings` (a string array).
+Page reads/writes use `GET`/`PUT /tasks/:id/pages/:slug`. Search uses
+`GET /tasks/:id/search?q=...`. Before a write (including page creation), use
+`task-knowledge-status` (`GET /tasks/:id/branch`) and pass its opaque string
+`revision` unchanged as `expectedRevision`. PUT requires a nonblank title of
+at most 200 characters and a nonblank body of at most 32,000 characters. On a
+409, re-read branch status and the existing page before retrying.
+
+For task delegation the host must provision the task branch and report
+`task.worktree` as an absolute directory path **inside the MAS container**;
+mount both the checkout and its Git metadata so they are usable there. MAS
+re-fetches this path before delegation and refuses to fall back to the main
+workspace if the path is missing or unavailable. It starts the specialist and
+its module tools there while retaining the manager's pinned team definitions.
+The default builder can edit with its assigned `write-file` tool and commit
+with `run-command` in that checkout. `write-file` checks paths against its
+working directory; `run-command` starts there but runs trusted shell commands
+with the local user's permissions. Working-directory routing is not a shell
+or filesystem sandbox.
 
 ## Chat with a raw ACP agent
 

@@ -1,8 +1,41 @@
 import { expect, test } from 'bun:test';
 import { createTestRenderer } from '@opentui/core/testing';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chatEndpoint } from './chat-connection';
+import { MAS } from './main';
 import { startServer } from './server';
 import { mountChat } from './tui';
+
+test('an accepted ACP prompt that hits the free usage limit is visible and chat can continue', async () => {
+	const cwd = await mkdtemp(join(tmpdir(), 'mas-tui-'));
+	const mas = new MAS(cwd);
+	mas.availableAcps = [{ name: 'OpenCode', command: [process.execPath, join(import.meta.dir, 'test-fixtures/opencode.ts')] }];
+	const server = startServer(mas, { port: 0 });
+	const tui = await createTestRenderer({ width: 100, height: 24 });
+	const chat = mountChat(tui.renderer, chatEndpoint(server.url.href), {});
+	const frame = async (content: string) => {
+		for (let i = 0; i < 100; i++) {
+			await tui.renderOnce();
+			if (tui.captureCharFrame().includes(content) && chat.state === 'ready') return;
+			await Bun.sleep(10);
+		}
+		throw new Error(`Expected a ready chat with ${content}:\n${tui.captureCharFrame()}`);
+	};
+	try {
+		await frame('Ready');
+		expect(chat.send('Hit the provider limit')).toBeNull();
+		await frame('free usage limit');
+		expect(chat.send('Follow-up after failure')).toBeNull();
+		await frame('Follow-up after failure');
+		expect(chat.sessionId).toBe('test-session');
+	} finally {
+		await tui.dispose();
+		await server.stop(true);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
 
 test('TUI streams a multiline turn and reconnects with the MAS session ID after cancellation', async () => {
 	const tui = await createTestRenderer({ width: 100, height: 24, kittyKeyboard: true });

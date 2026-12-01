@@ -1,12 +1,16 @@
 import type { ActiveSession, SessionId } from '@agentclientprotocol/sdk';
-import { resolve } from 'node:path';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
 import { installedAgentPresets, type AgentPreset } from './acp/agents';
-import { runPrompt, withAgentSession, type AgentSession } from './acp/session';
+import { agentEnvironment, untilAborted, withAgentSession } from './acp/session';
 import { prepareOpenCode } from './harness/opencode';
-import { requireDefinition } from './space/loader';
-import { loadModelPolicy, routeDelegation } from './space/model-routing';
+import { isDelegationTool, requireDefinition, toolsForAgent, type SpaceAgent } from './space/loader';
+import { fallbackRoutes, loadModelPolicy, routeDelegation, UnavailableModel, type Decision } from './space/model-routing';
 import { currentRevision, reloadRevision, type SpaceRevision } from './space/revisions';
 import { workflowPrompt } from './space/workflow';
+import { openTaskBridge } from './space/task-bridge';
+import { taskApi, taskId, taskPrompt, type TaskSnapshot } from './space/tasks';
+import { canFallback, failureMessage, sendPrompt, turnDeadline, type TurnOutput } from './turn';
 
 type AuthStop = AbortController | AbortSignal;
 type AuthAgent = AgentPreset | string | null;
@@ -14,11 +18,6 @@ type AuthAgent = AgentPreset | string | null;
 function isAuthStop(value: unknown): value is AuthStop {
 	return value instanceof AbortController || value instanceof AbortSignal;
 }
-
-type TurnOutput = {
-	chunk(text: string, first: boolean): void;
-	end(response: string, stopReason: string): void;
-};
 
 export type ChatIO = TurnOutput & {
 	read(sessionId: SessionId): string | null | Promise<string | null>;
@@ -40,34 +39,9 @@ const terminal: ChatIO = {
 	},
 };
 
-async function sendPrompt(
-	session: AgentSession,
-	prompt: string,
-	output: TurnOutput,
-): Promise<string> {
-	if (!prompt.trim()) return '';
-
-	let response = '';
-	const stopReason = await runPrompt(session, prompt, (update) => {
-		if (
-			update.sessionUpdate !== 'agent_message_chunk' ||
-			update.content.type !== 'text'
-		) {
-			return;
-		}
-		const { text } = update.content;
-		if (!text) return;
-
-		output.chunk(text, !response);
-		response += text;
-	});
-
-	output.end(response, stopReason);
-	return response;
-}
-
 export class MAS {
 	availableAcps: AgentPreset[];
+	private readonly activeTasks = new Map<SessionId, { id: string; pending?: string }>();
 
 	constructor(public cwd: string = process.cwd(), private readonly pinnedSpace?: SpaceRevision) {
 		this.availableAcps = installedAgentPresets();
@@ -109,7 +83,6 @@ export class MAS {
 		acp: AgentPreset | string | null,
 		space: SpaceRevision | null,
 		agentId?: string,
-		model?: string,
 	) {
 		if (!space) {
 			if (agentId)
@@ -132,21 +105,101 @@ export class MAS {
 		if (!harness) throw new Error('Install OpenCode to run this .space team');
 		if (harness.name !== 'OpenCode')
 			throw new Error(`No .space adapter for ${harness.name}`);
-		return { harness, options: prepareOpenCode(space, agent, model), agent };
+		return { harness, options: prepareOpenCode(space, agent), agent };
 	}
 
-	public async delegate(agentId: string, task: string, route: string | undefined, signal: AbortSignal) {
+	private async runTurn(
+		space: SpaceRevision | null, agent: SpaceAgent | undefined, harness: AgentPreset,
+		prompt: string, parent: AbortSignal, sessionId: SessionId | undefined, output: TurnOutput, route?: string,
+		selectedTask?: string, taskContext?: string, workdir?: string,
+	) {
+		const { signal, close } = turnDeadline(parent);
+		const problems: string[] = [];
+		const attempted = new Set<string | undefined>();
+		let previous: string | undefined;
+		const label = agent?.id ?? harness.name;
+		let bridge: ReturnType<typeof openTaskBridge> | undefined;
+		try {
+			if (space && agent) {
+				const manager = agent.id === space.manager;
+				const api = manager || selectedTask ? taskApi() : undefined;
+				if (selectedTask && !api) throw new Error('Active task requires the configured task API');
+				if (api) bridge = openTaskBridge(api, manager, selectedTask, signal,
+					selectedTask && manager && toolsForAgent(space, agent).some(isDelegationTool) ? async ({ agentId, task, route }, stop) => {
+					const info: string[] = [];
+					try {
+						const snapshot = await api.snapshot(selectedTask, stop);
+						const worker = new MAS(space.cwd, space);
+						worker.availableAcps = this.availableAcps;
+						const result = await worker.delegate(agentId, task, route, stop,
+								{ chunk() {}, end() {}, info: message => info.push(message) }, snapshot);
+							return { result, info };
+						} catch (error) { return { error: failureMessage(error), info }; }
+					} : undefined);
+			}
+			const policy = agent ? await untilAborted(signal, () => loadModelPolicy()) : undefined;
+			const candidates = [
+				{ check: () => routeDelegation(policy, { agentId: label, model: agent?.model, task: prompt, route }, signal) },
+				...fallbackRoutes(policy, label, signal),
+			];
+			for (const candidate of candidates) {
+				signal.throwIfAborted();
+				if ('model' in candidate && attempted.has(candidate.model)) continue;
+				let routing: Decision;
+				try {
+					routing = await untilAborted(signal, candidate.check);
+				} catch (error) {
+					signal.throwIfAborted();
+					if (!(error instanceof UnavailableModel)) throw error;
+					problems.push(error.message);
+					continue;
+				}
+				signal.throwIfAborted();
+				attempted.add(routing.model);
+				const model = routing.model ?? 'harness default';
+				if (problems.length) output.info?.(`${label}: switching ${previous ? `from ${previous} ` : ''}to ${model} (${problems.join('; ')})`);
+				previous = model;
+				let started = false;
+				try {
+					const options = space && agent ? prepareOpenCode(space, agent, routing.model, bridge?.config, workdir) : undefined;
+					return await withAgentSession(harness.command, signal, async (session) => ({
+						...await sendPrompt(session, taskContext ? taskPrompt(taskContext, prompt) : prompt, output, signal, () => { started = true; }),
+						sessionId: session.sessionId, routing,
+					}), workdir ?? this.cwd, sessionId, options);
+				} catch (error) {
+					signal.throwIfAborted();
+					problems.push(`${model}: ${failureMessage(error)}`);
+					if (started) {
+						problems.push('Not retried because the turn already produced a reply or started a tool call');
+						break;
+					}
+					if (!canFallback(error)) break;
+				}
+			}
+			throw new Error(problems.join('; '));
+		} catch (error) {
+			parent.throwIfAborted();
+			throw new Error(`${label} turn failed${signal.aborted && previous ? ` on ${previous}` : ''}: ${failureMessage(error)}`, { cause: error });
+		} finally {
+			await bridge?.close();
+			close();
+		}
+	}
+
+	public async delegate(agentId: string, task: string, route: string | undefined, signal: AbortSignal, output?: TurnOutput, selected?: TaskSnapshot) {
 		const space = this.pinnedSpace;
 		if (!space || agentId === space.manager) throw new Error('Delegate to a specialist, not the manager');
-		const agent = requireDefinition(space.agents, agentId, 'specialist');
-		const routing = await routeDelegation(await loadModelPolicy(), { agentId, task, route, model: agent.model }, signal);
-		signal.throwIfAborted();
-		const { harness, options } = this.prepare('OpenCode', space, agentId, routing.model);
-		let stopReason: string | undefined;
-		const response = await withAgentSession(harness.command, signal, (session) => sendPrompt(session, task, {
-			chunk() {},
-			end(_response, reason) { stopReason = reason; },
-		}), this.cwd, undefined, options);
+		const { agent, harness } = this.prepare('OpenCode', space, agentId);
+		let workdir: string | undefined;
+		if (selected) {
+			const path = selected.worktree;
+			if (!path || !isAbsolute(path) || path.includes('\0')) throw new Error('Host did not report an absolute task worktree path');
+			workdir = await realpath(path).catch(() => undefined);
+			if (!workdir || !(await stat(workdir).catch(() => undefined))?.isDirectory() || workdir === await realpath(space.cwd)) {
+				throw new Error('Task worktree is not available as a separate directory in the MAS container');
+			}
+		}
+		const { response, stopReason, routing } = await this.runTurn(space, agent, harness, task, signal, undefined, output ?? { chunk() {}, end() {} }, route, selected?.id, selected?.context, workdir);
 		return { agentId, response, stopReason, routing };
 	}
 
@@ -178,6 +231,7 @@ export class MAS {
 
 		const child = Bun.spawn([binary, ...args], {
 			cwd: resolve(this.cwd),
+			env: agentEnvironment(),
 			stdin: 'inherit',
 			stdout: 'inherit',
 			stderr: 'inherit',
@@ -203,27 +257,20 @@ export class MAS {
 		const signal = stop instanceof AbortController ? stop.signal : stop;
 		signal.throwIfAborted();
 		if (session !== null && typeof session !== 'string') {
-			return {
-				response: await sendPrompt(session, question, output),
-				session,
-				sessionId: session.sessionId,
-			};
+			const deadline = turnDeadline(signal);
+			try {
+				const { response } = await sendPrompt(session, question, output, deadline.signal);
+				return { response, session, sessionId: session.sessionId };
+			} finally { deadline.close(); }
 		}
 
 		const space = this.pinnedSpace ?? await currentRevision(this.cwd);
-		const { harness, options, agent } = this.prepare(acp, space, agentId);
-		return withAgentSession(
-			harness.command,
-			signal,
-			async (activeSession) => ({
-				response: await sendPrompt(activeSession, workflowPrompt(question, space, agent), output),
-				session: null,
-				sessionId: activeSession.sessionId,
-			}),
-			this.cwd,
-			session ?? undefined,
-			options,
-		);
+		const { harness, agent } = this.prepare(acp, space, agentId);
+		const selected = session ? this.activeTasks.get(session) : undefined;
+		if (selected && (!space || agent?.id !== space.manager || !taskApi())) throw new Error('Task sessions require the configured space manager');
+		const result = await this.runTurn(space, agent, harness, workflowPrompt(question, space, agent), signal, session ?? undefined, output, undefined, selected?.id, selected?.pending);
+		if (selected) delete selected.pending;
+		return { response: result.response, session: null, sessionId: result.sessionId };
 	}
 
 	public async chat(
@@ -236,66 +283,97 @@ export class MAS {
 		if (stop.signal.aborted) return { sessionId: null };
 
 		const prepare = (space: SpaceRevision | null) => ({ space, ...this.prepare(acp, space, agentId) });
-		type Prepared = ReturnType<typeof prepare>;
-		let reloading = false;
-		const run = ({ space, harness, options, agent }: Prepared) =>
-			withAgentSession(
-				harness.command,
-				stop.signal,
-				async (session) => {
-					reloading = false;
-					const label = agent
-						? `${agent.id} via ${harness.name}`
-						: harness.name;
-					io.info(
-						`Connected to ${label}${agent?.model ? ` (${agent.model})` : ''}. ${space ? 'Type /reload to apply changes or /exit to quit.' : 'Type /exit to quit.'}`,
-					);
-					if (space && agent?.id === space.manager && space.commands.size)
-						io.info(
-							`Manager workflows: ${[...space.commands.keys()].map((id) => `/${id}`).join(', ')}`,
-						);
+		let current = prepare(this.pinnedSpace ?? await currentRevision(this.cwd));
+		const { harness } = current;
+		let selected = sessionId ? this.activeTasks.get(sessionId) : undefined;
+		const canResume = () => current.space && current.agent?.id === current.space.manager;
+		if (selected && (!canResume() || !taskApi())) throw new Error('Task sessions require the configured space manager');
+		io.info(`Connected to ${current.agent ? `${current.agent.id} via ` : ''}${harness.name}. ${current.space ? 'Type /reload to apply changes or /exit to quit.' : 'Type /exit to quit.'}`);
+		if (canResume() && taskApi()) io.info('Use /resume <task UUID> to start a fresh chat for a task.');
+		if (current.space && current.agent?.id === current.space.manager && current.space.commands.size)
+			io.info(`Manager workflows: ${[...current.space.commands.keys()].map((id) => `/${id}`).join(', ')}`);
+
+		try {
+			if (harness.name !== 'OpenCode') {
+				// Other ACP agents may not support resuming between turns.
+				const lifetime = new AbortController();
+				await withAgentSession(harness.command, AbortSignal.any([stop.signal, lifetime.signal]), async (session) => {
+					sessionId = session.sessionId;
 					while (!stop.signal.aborted) {
 						const input = await io.read(session.sessionId);
 						if (stop.signal.aborted || input === null || input.trim() === '/exit') break;
-						if (space && input.trim() === '/reload') {
-							try {
-								return {
-									sessionId: session.sessionId,
-									next: await reloadRevision(this.cwd, prepare),
-								};
-							} catch (error) {
-								io.error(
-									`Could not reload .space: ${error instanceof Error ? error.message : error}`,
-								);
-								continue;
-							}
-						}
-						await sendPrompt(session, workflowPrompt(input, space, agent), io);
+						const deadline = turnDeadline(stop.signal);
+						try { await sendPrompt(session, input, io, deadline.signal); }
+						catch (error) {
+							if (stop.signal.aborted) break;
+							io.error(`Turn failed: ${failureMessage(error)}`);
+							if (deadline.signal.aborted) { lifetime.abort(); break; }
+						} finally { deadline.close(); }
 					}
-					return { sessionId: session.sessionId };
-				},
-				this.cwd,
-				sessionId ?? undefined,
-				options,
-			);
-
-		let current = prepare(this.pinnedSpace ?? await currentRevision(this.cwd));
-		while (!stop.signal.aborted) {
-			try {
-				const result = await run(current);
-				sessionId = result.sessionId;
-				if (!result.next) return { sessionId };
-				current = result.next;
-				reloading = true;
-				io.info(`Reloading session ${sessionId}…`);
-			} catch (cause) {
-				if (stop.signal.aborted) return { sessionId };
-				if (!reloading) throw cause;
-				throw new Error(
-					`Session ${sessionId} could not continue after reload: ${cause instanceof Error ? cause.message : cause}`,
-					{ cause },
-				);
+				}, this.cwd, sessionId ?? undefined).catch((error) => {
+					if (!lifetime.signal.aborted) throw error;
+				});
+				return { sessionId };
 			}
+
+			// Create or validate the conversation before advertising readiness, but
+			// choose and validate the model only when a turn is actually submitted.
+			const openSession = async (id?: SessionId) => {
+				const setup = turnDeadline(stop.signal);
+				const { options } = current;
+				try {
+					return await withAgentSession(harness.command, setup.signal, async (session) => session.sessionId,
+						this.cwd, id, options && { ...options, modelId: undefined });
+				} finally { setup.close(); }
+			};
+			sessionId = await openSession(sessionId ?? undefined);
+			if (selected) io.info(`Active task ${selected.id}.`);
+			while (!stop.signal.aborted) {
+				const input = await io.read(sessionId);
+				if (stop.signal.aborted || input === null || input.trim() === '/exit') break;
+				const { space, agent } = current;
+				const [command, argument, ...extra] = input.trim().split(/\s+/);
+				if (command === '/resume' || command === '/new') {
+					try {
+						if (command === '/new') {
+							if (argument) throw new Error('Usage: /new');
+							sessionId = await openSession();
+							selected = undefined;
+							io.info('Started a new conversation.');
+						} else {
+							const id = taskId.safeParse(argument);
+							if (!id.success || extra.length) throw new Error('Usage: /resume <task UUID>');
+							const api = canResume() ? taskApi() : undefined;
+							if (!api) throw new Error('/resume requires a space manager with task integration configured');
+							const snapshot = await api.snapshot(id.data, stop.signal);
+							sessionId = await openSession();
+							selected = { id: snapshot.id, pending: snapshot.context };
+							this.activeTasks.set(sessionId, selected);
+							io.info(`Resumed task ${snapshot.label} in a fresh conversation.`);
+						}
+					} catch (error) { if (!stop.signal.aborted) io.error(failureMessage(error)); }
+					continue;
+				}
+				if (space && input.trim() === '/reload') {
+					try {
+						current = await reloadRevision(this.cwd, revision => {
+							const next = prepare(revision);
+							if (selected && next.agent?.id !== next.space?.manager) throw new Error('Active task chat requires the space manager');
+							return next;
+						});
+						io.info(`Reloaded session ${sessionId}.`);
+					} catch (error) { io.error(`Could not reload .space: ${failureMessage(error)}`); }
+					continue;
+				}
+				try {
+					await this.runTurn(space, agent, harness, workflowPrompt(input, space, agent), stop.signal, sessionId, io, undefined, selected?.id, selected?.pending);
+					if (selected) delete selected.pending;
+				} catch (error) {
+					if (!stop.signal.aborted) io.error(failureMessage(error));
+				}
+			}
+		} catch (error) {
+			if (!stop.signal.aborted) throw error;
 		}
 		return { sessionId };
 	}

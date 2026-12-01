@@ -81,6 +81,7 @@ export function startServer(
 			}
 		},
 		websocket: {
+			idleTimeout: 0,
 			maxPayloadLength: maxPayload,
 			closeOnBackpressureLimit: true,
 			open(ws) {
