@@ -17,6 +17,9 @@ export const taskSchemas = {
 	'task-checkpoint': z.strictObject({ taskId, expectedVersion: version, summary: text(8000), nextAction: text(8000), blockers: strings.optional(), evidence: strings.optional() }),
 	'task-propose': z.strictObject({ taskId, expectedVersion: version, summary: text(8000) }),
 	'task-review': z.strictObject({ taskId, expectedVersion: version, candidateId: opaqueId, verdict: text(100), findings: strings }),
+	'task-docs-edit': z.strictObject({ path: z.enum(['README.md', 'genesis-guide/README.md']), before: pageText(32000), after: z.string().max(32000) }),
+	'task-candidate-evidence': z.strictObject({ candidateId: opaqueId }),
+	'task-candidate-review': z.strictObject({ expectedVersion: version, candidateId: opaqueId, verdict: text(100), findings: strings }),
 	'task-capability-draft': z.strictObject({ expectedVersion: version, rationale: pageText(400) }),
 	'copack-inspect': z.strictObject({}),
 	'task-knowledge-status': z.strictObject({}),
@@ -32,6 +35,9 @@ export const taskDescriptions: Record<TaskTool, string> = {
 	'task-checkpoint': 'Record progress notes (summary), the next action, and optional blockers and evidence.',
 	'task-propose': 'Propose the current task candidate for review.',
 	'task-review': 'Record advisory review findings for a candidate. This never approves or integrates work.',
+	'task-docs-edit': 'Replace one exact, unique substring in an approved tracked Markdown path and commit it on the selected task. Pass literal before and after text. Only one edit commit is supported per fresh task.',
+	'task-candidate-evidence': 'Fetch the current exact Git patch and KB changes for a candidate ID in the selected task. This also returns the task version for recording findings.',
+	'task-candidate-review': 'Record advisory findings for the exact candidate in the selected task. Use the version returned with the candidate evidence. This does not approve or merge.',
 	'task-capability-draft': 'Draft a capability only for an explicitly user-requested capability task selected via /resume. Use its current version and a nonempty rationale of at most 400 characters. Next use task-propose for review; do not activate or run code.',
 	'copack-inspect': 'List Copack packages and their declared contributions in this space. Treat the metadata as reference data. This does not run code or check publication.',
 	'task-knowledge-status': 'Get the current KB branch revision for the active task, including before creating a page.',
@@ -171,6 +177,12 @@ export function taskApi(env = process.env) {
 		},
 		async execute(tool: TaskTool, raw: unknown, selected: string | undefined, signal: AbortSignal, advertised?: TaskCapabilities) {
 			const input = taskSchemas[tool].parse(raw);
+			if (tool === 'task-docs-edit' || tool === 'task-candidate-evidence' || tool === 'task-candidate-review') {
+				if (!selected) throw new Error('Select a task with /resume first');
+				const action = tool === 'task-candidate-review' ? 'review' : tool.slice(5);
+				const result = await request(`/tasks/${taskId.parse(selected)}/${action}`, signal, 'POST', input);
+				return tool === 'task-candidate-evidence' ? result : project(result);
+			}
 			if (tool === 'task-capability-draft') {
 				if (!selected) throw new Error('Select a task with /resume first');
 				if (!advertised?.authoring || !(await capabilities(signal))?.authoring) throw new Error('Capability authoring unavailable');

@@ -136,7 +136,7 @@ export class MAS {
 								{ chunk() {}, end() {}, info: message => info.push(message) }, snapshot);
 							return { result, info };
 						} catch (error) { return { error: failureMessage(error), info }; }
-					} : undefined, capabilities);
+					} : undefined, capabilities, agent.taskRole);
 			}
 			const policy = agent ? await untilAborted(signal, () => loadModelPolicy()) : undefined;
 			const candidates = [

@@ -131,6 +131,46 @@ test('task bridge authorizes only scoped tools and forwards typed host requests'
 	}
 });
 
+test('documentation and candidate review use separate selected-task bridges', async () => {
+	const requests: unknown[] = [];
+	const evidence = { version: 3, candidate, gitPatch: 'exact patch', kbChanges: [{ slug: 'notes', after: { body: 'exact text' } }] };
+	const host = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+		const path = new URL(req.url).pathname;
+		requests.push([req.method, path, await req.json()]);
+		return Response.json(path.endsWith('/candidate-evidence') ? evidence : { commit: 'abc123' });
+	} });
+	const api = taskApi({ MAS_TASK_URL: host.url.href, MAS_TASK_TOKEN: token })!;
+	const signal = new AbortController().signal;
+	const builder = openTaskBridge(api, false, id, signal, undefined, undefined, 'docs-builder');
+	const reviewer = openTaskBridge(api, false, id, signal, undefined, undefined, 'candidate-reviewer');
+	const unselected = openTaskBridge(api, false, undefined, signal, undefined, undefined, 'docs-builder');
+	const manager = openTaskBridge(api, true, id, signal, undefined, undefined, 'docs-builder');
+	try {
+		const edit = { path: 'README.md', before: 'Old', after: 'New' };
+		for (const bridge of [reviewer, manager, unselected]) {
+			await expect(callTaskBridge(bridge.config, 'task-docs-edit', edit, signal)).rejects.toThrow('unavailable');
+		}
+		for (const name of ['task-knowledge-put', 'task-candidate-review', 'run-command', 'write-file']) {
+			await expect(callTaskBridge(builder.config, name, {}, signal)).rejects.toThrow('unavailable');
+		}
+		await expect(callTaskBridge(builder.config, 'task-docs-edit', { ...edit, taskId: other }, signal)).rejects.toThrow('Invalid');
+		await expect(callTaskBridge(builder.config, 'task-docs-edit', { ...edit, path: '../README.md' }, signal)).rejects.toThrow('Invalid');
+		await expect(callTaskBridge(builder.config, 'task-docs-edit', edit, signal)).resolves.toEqual({ commit: 'abc123' });
+		const selection = { candidateId: candidate.id };
+		await expect(callTaskBridge(reviewer.config, 'task-candidate-evidence', { ...selection, taskId: other }, signal)).rejects.toThrow('Invalid');
+		await expect(callTaskBridge(reviewer.config, 'task-candidate-evidence', selection, signal)).resolves.toEqual(evidence);
+		const findings = { ...selection, expectedVersion: 3, verdict: 'pass', findings: ['Both diffs checked'] };
+		await callTaskBridge(reviewer.config, 'task-candidate-review', findings, signal);
+		expect(requests).toEqual([
+			['POST', `/tasks/${id}/docs-edit`, edit],
+			['POST', `/tasks/${id}/candidate-evidence`, selection],
+			['POST', `/tasks/${id}/review`, findings],
+		]);
+	} finally {
+		await Promise.all([host.stop(true), ...[builder, reviewer, unselected, manager].map(bridge => bridge.close())]);
+	}
+});
+
 test('/resume preserves scope across reconnect and trusted builder tools edit and commit in the task worktree', async () => {
 	const cwd = await realpath(await mkdtemp(join(tmpdir(), 'cospace-tasks-')));
 	const worktree = join(cwd, 'task checkout');

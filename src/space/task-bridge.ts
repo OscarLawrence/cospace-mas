@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { id, text } from './loader';
-import { knowledgeTaskTools, managerTaskTools } from './task-contract';
+import { knowledgeTaskTools, managerTaskTools, taskRoles } from './task-contract';
 import { boundedJson, type TaskApi, type TaskCapabilities, type TaskTool } from './tasks';
 
 export const delegationInput = z.strictObject({ agentId: id, task: text,
@@ -11,10 +11,16 @@ type Delegate = (input: z.infer<typeof delegationInput>, signal: AbortSignal) =>
 export const taskBridgeSchema = z.strictObject({
 	url: z.url(), key: z.string(), selected: z.boolean(), delegation: z.boolean(),
 	authoring: z.boolean().optional(), copackInspect: z.boolean().optional(),
+	taskRole: z.enum(taskRoles).optional(),
 });
 export type TaskBridge = z.infer<typeof taskBridgeSchema>;
-export function availableTaskTools(manager: boolean, { selected, authoring, copackInspect }: Pick<TaskBridge, 'selected' | 'authoring' | 'copackInspect'>): TaskTool[] {
+export function availableTaskTools(manager: boolean, { selected, authoring, copackInspect, taskRole }: Omit<TaskBridge, 'url' | 'key' | 'delegation'>): TaskTool[] {
 	const tools: TaskTool[] = [...(manager ? managerTaskTools : []), ...(selected ? knowledgeTaskTools : [])];
+	if (!manager && selected && taskRole) {
+		tools.splice(tools.indexOf('task-knowledge-put'), 1);
+		if (taskRole === 'docs-builder') tools.push('task-docs-edit');
+		if (taskRole === 'candidate-reviewer') tools.push('task-candidate-evidence', 'task-candidate-review');
+	}
 	if (manager && selected && authoring) tools.push('task-capability-draft');
 	if (manager && copackInspect) tools.push('copack-inspect');
 	return tools;
@@ -22,13 +28,14 @@ export function availableTaskTools(manager: boolean, { selected, authoring, copa
 
 /** Keep host credentials in MAS. The stdio child receives only a turn-local,
  * loopback capability whose tool allowlist and task selection are fixed here. */
-export function openTaskBridge(api: TaskApi, manager: boolean, selected: string | undefined, signal: AbortSignal, delegate?: Delegate, capabilities?: TaskCapabilities) {
+export function openTaskBridge(api: TaskApi, manager: boolean, selected: string | undefined, signal: AbortSignal, delegate?: Delegate, capabilities?: TaskCapabilities, taskRole?: TaskBridge['taskRole']) {
 	// Leave room for JSON escaping a full 32,000-character Markdown body.
 	const bodyLimit = 256 * 1024;
 	const key = randomBytes(32).toString('hex');
 	const secret = Buffer.from(`Bearer ${key}`);
 	const advertised = manager && capabilities ? { ...capabilities } : undefined;
-	const flags = { selected: selected !== undefined, authoring: advertised?.authoring === true, copackInspect: !!advertised?.copackInspect };
+	const flags = { selected: selected !== undefined, authoring: advertised?.authoring === true, copackInspect: !!advertised?.copackInspect,
+		taskRole: !manager && selected ? taskRole : undefined };
 	const allowed = new Set<string>(availableTaskTools(manager, flags));
 	const lifetime = new AbortController();
 	const server = Bun.serve({

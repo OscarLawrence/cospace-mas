@@ -1,7 +1,7 @@
 import { lstat, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { isTaskTool, reservedCommands } from './task-contract';
+import { isTaskTool, reservedCommands, taskRoles } from './task-contract';
 
 export const id = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 export const text = z.string().trim().min(1);
@@ -13,6 +13,7 @@ const agentMeta = z.strictObject({
 	model: modelId.optional(),
 	skills: z.array(id).default([]),
 	tools: z.array(id).default([]),
+	taskRole: z.enum(taskRoles).optional(),
 });
 const commandMeta = z.strictObject({ description: text, agent: id });
 const skillMeta = z.object({ name: id, description: text });
