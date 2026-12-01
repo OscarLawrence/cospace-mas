@@ -3,9 +3,9 @@
 **Status: immediate next step. Design only — none of this is implemented.**
 Nothing described here exists in the codebase yet; the current behaviour is
 described in [Model policy and fallbacks](../README.md#model-policy-and-fallbacks).
-§1 describes the reviewed working tree, where `src/harness/common.ts` and this
-file are still uncommitted; re-check the table against the commit that lands
-them.
+§1 describes the working tree at the time of writing; `src/harness/common.ts`
+and this file have since been committed, so re-check the table against the
+current HEAD.
 
 The goal is a space that selects models autonomously from what is actually
 available and efficient, and plans its own work around the resources it has. An
