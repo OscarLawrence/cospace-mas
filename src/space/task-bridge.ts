@@ -2,26 +2,34 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { id, text } from './loader';
 import { knowledgeTaskTools, managerTaskTools } from './task-contract';
-import { boundedJson, type TaskApi, type TaskTool } from './tasks';
+import { boundedJson, type TaskApi, type TaskCapabilities, type TaskTool } from './tasks';
 
 export const delegationInput = z.strictObject({ agentId: id, task: text,
 	route: id.optional().describe('Approved one-run model route alias, or auto if enabled. Omit to use the agent default.'),
 });
 type Delegate = (input: z.infer<typeof delegationInput>, signal: AbortSignal) => Promise<unknown>;
-export type TaskBridge = { url: string; key: string; selected: boolean; delegation: boolean };
-export const taskBridgeSchema = z.strictObject({ url: z.url(), key: z.string(), selected: z.boolean(), delegation: z.boolean() });
-export function availableTaskTools(manager: boolean, selected: boolean): TaskTool[] {
-	return [...(manager ? managerTaskTools : []), ...(selected ? knowledgeTaskTools : [])];
+export const taskBridgeSchema = z.strictObject({
+	url: z.url(), key: z.string(), selected: z.boolean(), delegation: z.boolean(),
+	authoring: z.boolean().optional(), copackInspect: z.boolean().optional(),
+});
+export type TaskBridge = z.infer<typeof taskBridgeSchema>;
+export function availableTaskTools(manager: boolean, { selected, authoring, copackInspect }: Pick<TaskBridge, 'selected' | 'authoring' | 'copackInspect'>): TaskTool[] {
+	const tools: TaskTool[] = [...(manager ? managerTaskTools : []), ...(selected ? knowledgeTaskTools : [])];
+	if (manager && selected && authoring) tools.push('task-capability-draft');
+	if (manager && copackInspect) tools.push('copack-inspect');
+	return tools;
 }
 
 /** Keep host credentials in MAS. The stdio child receives only a turn-local,
  * loopback capability whose tool allowlist and task selection are fixed here. */
-export function openTaskBridge(api: TaskApi, manager: boolean, selected: string | undefined, signal: AbortSignal, delegate?: Delegate) {
+export function openTaskBridge(api: TaskApi, manager: boolean, selected: string | undefined, signal: AbortSignal, delegate?: Delegate, capabilities?: TaskCapabilities) {
 	// Leave room for JSON escaping a full 32,000-character Markdown body.
 	const bodyLimit = 256 * 1024;
 	const key = randomBytes(32).toString('hex');
 	const secret = Buffer.from(`Bearer ${key}`);
-	const allowed = new Set<string>(availableTaskTools(manager, selected !== undefined));
+	const advertised = manager && capabilities ? { ...capabilities } : undefined;
+	const flags = { selected: selected !== undefined, authoring: advertised?.authoring === true, copackInspect: !!advertised?.copackInspect };
+	const allowed = new Set<string>(availableTaskTools(manager, flags));
 	const lifetime = new AbortController();
 	const server = Bun.serve({
 		hostname: '127.0.0.1', port: 0, maxRequestBodySize: bodyLimit, idleTimeout: 0,
@@ -36,7 +44,7 @@ export function openTaskBridge(api: TaskApi, manager: boolean, selected: string 
 				const input = await boundedJson(req, bodyLimit);
 				const value = delegate && tool === 'delegate'
 					? await delegate(delegationInput.parse(input), stop)
-					: await api.execute(tool as TaskTool, input, selected, stop);
+					: await api.execute(tool as TaskTool, input, selected, stop, advertised);
 				return Response.json({ value });
 			} catch (error) {
 				return Response.json({ error: stop.aborted ? 'Task tool cancelled' : error instanceof z.ZodError ? 'Invalid task tool input' : error instanceof Error ? error.message : 'Task tool failed' });
@@ -44,7 +52,7 @@ export function openTaskBridge(api: TaskApi, manager: boolean, selected: string 
 		},
 	});
 	return {
-		config: { url: server.url.href, key, selected: selected !== undefined, delegation: !!delegate },
+		config: { url: server.url.href, key, ...flags, delegation: !!delegate },
 		close: () => { lifetime.abort(); return server.stop(true); },
 	};
 }

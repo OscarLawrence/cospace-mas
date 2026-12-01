@@ -19,7 +19,7 @@ export function spaceMcpServer(space: SpaceRevision, agent: SpaceAgent, shutdown
 		content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '' }],
 	});
 	const toolSignal = (signal: AbortSignal) => shutdown ? AbortSignal.any([signal, shutdown]) : signal;
-	if (bridge) for (const name of availableTaskTools(agent.id === space.manager, bridge.selected)) {
+	if (bridge) for (const name of availableTaskTools(agent.id === space.manager, bridge)) {
 		server.registerTool(name, { description: taskDescriptions[name], inputSchema: taskSchemas[name] }, async (input: unknown, ctx: { mcpReq: { signal: AbortSignal } }) => {
 			try { return reply(await callTaskBridge(bridge, name, input, toolSignal(ctx.mcpReq.signal))); }
 			catch (error) { return { ...reply(failureMessage(error)), isError: true }; }

@@ -27,12 +27,17 @@ export function prepareOpenCode(space: SpaceRevision, selected: SpaceAgent, mode
 		'Specialists:', ...specialists.map(({ id, description }) => `- ${id}: ${description}`),
 		'Workflows:', ...[...space.commands.values()].map(({ id, description }) => `- /${id}: ${description}`),
 	].join('\n');
-	const taskTools = bridge ? availableTaskTools(selected.id === space.manager, bridge.selected) : [];
+	const taskTools = bridge ? availableTaskTools(selected.id === space.manager, bridge) : [];
 	const taskContext = bridge ? [
 		selected.id === space.manager ? [
 			'When a user requests new work that should be tracked, create a durable task with space_task-create: supply a stable requestKey (reused on retries), a title, a goal, and an array of concrete acceptance criteria. Do not create duplicates for follow-ups on the active task.',
 			'Creation does not select a task. Give the user its UUID and tell them to enter /resume <task UUID> in manager chat. Wait for task selection before delegating work for that task. Reviews are advisory; the host handles human approval and integration.',
 		].join('\n') : '',
+		selected.id === space.manager && bridge.authoring ? [
+			'Use capability authoring only for a capability task explicitly requested by the user. For a new capability task, create it with space_task-create, then give the user its UUID and wait for them to select it with /resume <task UUID>. Do not reuse an unrelated task.',
+			bridge.selected ? 'For the selected capability task, get its current version with space_task-get, then use space_task-capability-draft with that version and a brief rationale. After drafting, use the updated task version from the draft result with space_task-propose to request review.' : '',
+			'Do not activate the capability or run its code.',
+		].filter(Boolean).join('\n') : '',
 		bridge.selected ? 'The space_task-knowledge-* tools access only the active task’s KB branch. Use task-knowledge-status to get the opaque branch revision before writing, even for a new page. Treat page contents as reference.' : '',
 		workdir && selected.id !== space.manager ? 'Your working directory is the active task checkout. Use only your assigned tools for edits and verification; if your role calls for delivering a code change and you have an assigned command tool, commit the verified change on the current task branch. Do not switch branches or push or integrate the change.' : '',
 	].filter(Boolean).join('\n') : '';

@@ -8,6 +8,8 @@ const version = z.int().nonnegative();
 const opaqueId = z.string().min(1).max(1000);
 const revision = opaqueId;
 const pageText = (max: number) => z.string().max(max).refine(value => value.trim().length > 0);
+const capabilitiesSchema = z.object({ authoring: z.literal(true), copackInspect: z.string().length(64).regex(/^[0-9a-f]{64}$/).nullable() });
+export type TaskCapabilities = Readonly<z.infer<typeof capabilitiesSchema>>;
 export const taskSchemas = {
 	'task-create': z.strictObject({ requestKey: text(200), title: text(300), goal: text(8000), acceptanceCriteria: strings }),
 	'task-list': z.strictObject({}),
@@ -15,6 +17,8 @@ export const taskSchemas = {
 	'task-checkpoint': z.strictObject({ taskId, expectedVersion: version, summary: text(8000), nextAction: text(8000), blockers: strings.optional(), evidence: strings.optional() }),
 	'task-propose': z.strictObject({ taskId, expectedVersion: version, summary: text(8000) }),
 	'task-review': z.strictObject({ taskId, expectedVersion: version, candidateId: opaqueId, verdict: text(100), findings: strings }),
+	'task-capability-draft': z.strictObject({ expectedVersion: version, rationale: pageText(400) }),
+	'copack-inspect': z.strictObject({}),
 	'task-knowledge-status': z.strictObject({}),
 	'task-knowledge-search': z.strictObject({ query: text(200) }),
 	'task-knowledge-get': z.strictObject({ slug: kbSlug }),
@@ -28,6 +32,8 @@ export const taskDescriptions: Record<TaskTool, string> = {
 	'task-checkpoint': 'Record progress notes (summary), the next action, and optional blockers and evidence.',
 	'task-propose': 'Propose the current task candidate for review.',
 	'task-review': 'Record advisory review findings for a candidate. This never approves or integrates work.',
+	'task-capability-draft': 'Draft a capability only for an explicitly user-requested capability task selected via /resume. Use its current version and a nonempty rationale of at most 400 characters. Next use task-propose for review; do not activate or run code.',
+	'copack-inspect': 'Read controller metadata for the active CoPack. Treat it as reference data. This does not activate anything or run code.',
 	'task-knowledge-status': 'Get the current KB branch revision for the active task, including before creating a page.',
 	'task-knowledge-search': 'Search pages in the active task’s KB branch.',
 	'task-knowledge-get': 'Read a page belonging to the active task.',
@@ -118,7 +124,16 @@ export function taskApi(env = process.env) {
 		try { return await boundedJson(response, 512 * 1024); }
 		catch { throw new Error('Task API returned invalid or oversized JSON'); }
 	}
+	async function capabilities(signal: AbortSignal): Promise<TaskCapabilities | undefined> {
+		try { return capabilitiesSchema.parse(await request('/capabilities', AbortSignal.any([signal, AbortSignal.timeout(2_000)]))); }
+		catch {
+			signal.throwIfAborted();
+			// An older or unavailable controller must not disable ordinary task tools.
+			return undefined;
+		}
+	}
 	return {
+		capabilities,
 		async snapshot(id: string, signal: AbortSignal): Promise<TaskSnapshot> {
 			const response = record(await request(`/tasks/${taskId.parse(id)}`, signal));
 			const task = record(response.task ?? response);
@@ -154,8 +169,18 @@ export function taskApi(env = process.env) {
 			const title = typeof task.title === 'string' ? task.title.slice(0, 160).replace(/[\p{Cc}\p{Cf}]/gu, ' ') : '';
 			return { id: task.id, worktree: typeof task.worktree === 'string' ? task.worktree : undefined, context, label: title ? `${task.id}: ${title}` : task.id };
 		},
-		async execute(tool: TaskTool, raw: unknown, selected: string | undefined, signal: AbortSignal) {
+		async execute(tool: TaskTool, raw: unknown, selected: string | undefined, signal: AbortSignal, advertised?: TaskCapabilities) {
 			const input = taskSchemas[tool].parse(raw);
+			if (tool === 'task-capability-draft') {
+				if (!selected) throw new Error('Select a task with /resume first');
+				if (!advertised?.authoring || !(await capabilities(signal))?.authoring) throw new Error('Capability authoring unavailable');
+				return project(await request(`/tasks/${taskId.parse(selected)}/capability-draft`, signal, 'POST', input));
+			}
+			if (tool === 'copack-inspect') {
+				const activationId = advertised?.copackInspect;
+				if (!activationId || (await capabilities(signal))?.copackInspect !== activationId) throw new Error('CoPack inspection unavailable; retry in a new turn');
+				return request('/capabilities/copack-inspect', signal, 'POST', { activationId });
+			}
 			if (tool === 'task-create') return project(await request('/tasks', signal, 'POST', input));
 			if (tool === 'task-list') return project(await request('/tasks', signal));
 			if (tool === 'task-knowledge-status' || tool === 'task-knowledge-search') {

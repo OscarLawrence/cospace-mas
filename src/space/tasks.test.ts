@@ -11,6 +11,69 @@ const other = '8e3dc81a-dc6b-4140-a24b-2246b640d39b';
 const token = 'host-only-test-token';
 const revision = 'branch:39a00f';
 const candidate = { id: 'candidate-1', gitBase: 'abc123', git: '000abc', kbBase: 'branch:003', kb: revision, summary: 'Ready' };
+const activationId = 'a'.repeat(64);
+
+test('capability invocations keep task and activation scope in the bridge and revalidate with the controller', async () => {
+	const requests: unknown[] = [];
+	let advertised: unknown = { authoring: true, copackInspect: activationId, internal: token };
+	let draftStatus = 200;
+	const metadata = { name: 'Active CoPack', manifest: { format: 1 } };
+	const host = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+		const path = new URL(req.url).pathname;
+		requests.push([req.method, path, req.headers.get('authorization'), req.body ? await req.json() : null]);
+		if (path === '/capabilities') return Response.json(advertised);
+		if (path === '/capabilities/copack-inspect') return Response.json(metadata);
+		if (path === `/tasks/${id}/capability-draft`) return Response.json({ task: { id, version: 4, worktree: '/private' }, commit: 'abc123' }, { status: draftStatus });
+		return new Response(null, { status: 404 });
+	} });
+	const api = taskApi({ MAS_TASK_URL: host.url.href, MAS_TASK_TOKEN: token })!;
+	const signal = new AbortController().signal;
+	const bridges: ReturnType<typeof openTaskBridge>[] = [];
+	try {
+		const snapshot = await api.capabilities(signal);
+		expect(snapshot).toEqual({ authoring: true, copackInspect: activationId });
+		const connect = (manager: boolean, selected?: string) => {
+			const bridge = openTaskBridge(api, manager, selected, signal, undefined, snapshot);
+			bridges.push(bridge);
+			expect(JSON.stringify(bridge.config)).not.toContain(activationId);
+			return (tool: string, args: unknown) => callTaskBridge(bridge.config, tool, args, signal);
+		};
+		const run = connect(true, id);
+		const manager = connect(true);
+		const worker = connect(false, id);
+		const draft = { expectedVersion: 3, rationale: 'Explicitly requested by the user' };
+		await expect(manager('task-capability-draft', draft)).rejects.toThrow('unavailable');
+		await expect(worker('task-capability-draft', draft)).rejects.toThrow('unavailable');
+		await expect(worker('copack-inspect', {})).rejects.toThrow('unavailable');
+		for (const invalid of [{ ...draft, taskId: other }, { ...draft, rationale: ' \n ' }, { ...draft, rationale: 'x'.repeat(401) }, { ...draft, expectedVersion: -1 }]) {
+			await expect(run('task-capability-draft', invalid)).rejects.toThrow('Invalid');
+		}
+		for (const invalid of [{ activationId }, { path: '/private' }]) {
+			await expect(run('copack-inspect', invalid)).rejects.toThrow('Invalid');
+		}
+		await expect(run('task-capability-draft', draft)).resolves.toEqual({ task: { id, version: 4 }, commit: 'abc123' });
+		draftStatus = 409;
+		await expect(run('task-capability-draft', draft)).rejects.toThrow('409; reload current state');
+		await expect(manager('copack-inspect', {})).resolves.toEqual(metadata);
+		for (const next of [null, 'b'.repeat(64)]) {
+			advertised = { authoring: true, copackInspect: next };
+			await expect(run('copack-inspect', {})).rejects.toThrow('retry in a new turn');
+		}
+		advertised = { authoring: false, copackInspect: activationId };
+		await expect(run('task-capability-draft', draft)).rejects.toThrow('authoring unavailable');
+		advertised = { authoring: true, copackInspect: activationId.toUpperCase() };
+		await expect(api.capabilities(signal)).resolves.toBeUndefined();
+		const discover = ['GET', '/capabilities', null];
+		expect(requests).toEqual([
+			discover, discover, ['POST', `/tasks/${id}/capability-draft`, draft],
+			discover, ['POST', `/tasks/${id}/capability-draft`, draft],
+			discover, ['POST', '/capabilities/copack-inspect', { activationId }],
+			discover, discover, discover, discover,
+		].map(([method, path, body]) => [method, path, `Bearer ${token}`, body]));
+	} finally {
+		await Promise.all([...bridges.map(bridge => bridge.close()), host.stop(true)]);
+	}
+});
 
 test('task bridge authorizes only scoped tools and forwards typed host requests', async () => {
 	const requests: unknown[] = [];
@@ -73,6 +136,8 @@ test('/resume preserves scope across reconnect and trusted builder tools edit an
 	const worktree = join(cwd, 'task checkout');
 	const stub = join(cwd, 'opencode');
 	const paths: string[] = [];
+	let discoveries = 0;
+	let capabilities: { authoring: true; copackInspect: string | null } | undefined;
 	const git = (root: string, ...args: string[]) => {
 		const result = Bun.spawnSync(['git', ...args], { cwd: root });
 		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
@@ -81,6 +146,10 @@ test('/resume preserves scope across reconnect and trusted builder tools edit an
 	let reportedWorktree = worktree;
 	const host = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
 		const path = new URL(req.url).pathname;
+		if (path === '/capabilities') {
+			discoveries++;
+			return capabilities ? Response.json(capabilities) : new Response(null, { status: 404 });
+		}
 		paths.push(path);
 		if (path === `/tasks/${id}`) return Response.json({ task: {
 			id, title: 'Important task\x1b', version: 7, worktree: reportedWorktree, internal: token,
@@ -111,13 +180,20 @@ test('/resume preserves scope across reconnect and trusted builder tools edit an
 			if (original === undefined) { original = session; return `/resume ${id}`; }
 			expect(session).not.toBe(original);
 			expect(paths).toEqual([`/tasks/${id}`]);
+			expect(discoveries).toBe(0);
 			expect(results).toHaveLength(0);
 			return null;
 		}));
 		expect(info.join('\n')).toContain(`Resumed task ${id}: Important task`);
 		expect(info.join('\n')).not.toContain('\x1b');
 		const turns = ['Delegate to builder: Read task page', 'Delegate to builder: Edit and commit task', `/resume ${other}`, 'Read task page', '/new', 'Unscoped'];
-		await mas.chat(undefined, null, resumed.sessionId, undefined, io(() => turns.shift() ?? null));
+		await mas.chat(undefined, null, resumed.sessionId, undefined, io(() => {
+			const next = turns.shift();
+			if (next === 'Delegate to builder: Edit and commit task') capabilities = { authoring: true, copackInspect: activationId };
+			if (next === 'Read task page') capabilities = { authoring: true, copackInspect: null };
+			if (next === 'Unscoped') capabilities = { authoring: true, copackInspect: activationId };
+			return next ?? null;
+		}));
 		expect(errors).toEqual(['Task API returned HTTP 404']);
 		const [manager, edit, followup, fresh] = results;
 		const json = manager.prompt.split('\n')[1];
@@ -127,12 +203,30 @@ test('/resume preserves scope across reconnect and trusted builder tools edit an
 		expect(manager.prompt).not.toContain(worktree);
 		expect(manager.leakedCredentials).toBe(false);
 		expect(manager.taskTools.tools.map(({ name }: { name: string }) => name)).toContain('task-review');
+		const names = (result: typeof manager) => result.taskTools.tools.map(({ name }: { name: string }) => name);
+		expect(names(manager)).not.toContain('task-capability-draft');
+		expect(names(manager)).not.toContain('copack-inspect');
+		expect(names(edit)).toEqual(expect.arrayContaining(['task-capability-draft', 'copack-inspect']));
+		expect(edit.permission).toMatchObject({ 'space_task-capability-draft': 'allow', 'space_copack-inspect': 'allow' });
+		expect(edit.instructions).toContain('explicitly requested by the user');
+		expect(edit.instructions).toContain('space_task-propose to request review');
+		expect(edit.instructions).toContain('Do not activate the capability or run its code');
+		expect(names(followup)).toContain('task-capability-draft');
+		expect(names(followup)).not.toContain('copack-inspect');
+		expect(followup.permission['space_copack-inspect']).toBeUndefined();
+		expect(names(fresh)).toContain('copack-inspect');
+		expect(names(fresh)).not.toContain('task-capability-draft');
+		expect(fresh.permission['space_task-capability-draft']).toBeUndefined();
+		expect(discoveries).toBe(4);
 		const builder = JSON.parse(JSON.parse(manager.delegation.content.at(-1).text).response);
 		expect(builder.cwd).toBe(worktree);
 		expect(builder.leakedCredentials).toBe(false);
 		expect(builder.taskTools.tools.map(({ name }: { name: string }) => name).filter((name: string) => name.startsWith('task-'))).toEqual(['task-knowledge-status', 'task-knowledge-search', 'task-knowledge-get', 'task-knowledge-put']);
 		expect(JSON.parse(builder.page.content[0].text)).toEqual({ page: { slug: 'notes', title: 'Notes', body: 'Task memory' }, revision });
-		const { taskEdit, permission } = JSON.parse(JSON.parse(edit.delegation.content.at(-1).text).response);
+		const editBuilder = JSON.parse(JSON.parse(edit.delegation.content.at(-1).text).response);
+		expect(names(editBuilder)).not.toContain('task-capability-draft');
+		expect(names(editBuilder)).not.toContain('copack-inspect');
+		const { taskEdit, permission } = editBuilder;
 		expect(permission).toMatchObject({ '*': 'deny', 'space_write-file': 'allow', 'space_run-command': 'allow' });
 		expect(taskEdit.outside).toMatchObject({ isError: true, content: [expect.objectContaining({ text: expect.stringContaining('outside the workspace') })] });
 		expect(JSON.parse(taskEdit.write.content[0].text)).toEqual({ path: 'task.txt', bytes: 12 });

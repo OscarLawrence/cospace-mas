@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { prepareOpenCode } from '../harness/opencode';
 import { loadSpace, requireDefinition } from './loader';
 import { currentRevision, reloadRevision } from './revisions';
+import { capabilityTools } from './task-contract';
 
 test.skipIf(process.platform !== 'linux')('the genesis MCP server stages and validates a complete workflow and scopes tools to the selected member', async () => {
 	const cwd = await mkdtemp(join(tmpdir(), 'cospace-test-'));
@@ -119,6 +120,11 @@ agents:
 		});
 		await withMcp('tool-creator', async (request) => {
 			const createTool = (input: object) => request('tools/call', { name: 'create-tool', arguments: { description: 'Normalize release titles', id: 'normalize-title', implementation: 'module', assignTo: 'releaser', ...input } });
+			for (const id of capabilityTools) {
+				const reserved = await createTool({ id, body: 'export default () => "unused";' });
+				expect(reserved.isError).toBe(true);
+				expect(reserved.content[0].text).toContain(`${id} is reserved by MAS`);
+			}
 			expect((await createTool({ body: 'const x = 1;', inputsJson: '{}' })).isError).toBe(true);
 			expect((await createTool({ body: 'export default () => "unused";', assignTo: 'manager' })).isError).toBe(true);
 			expect((await loadSpace(cwd))?.tools.has('normalize-title')).toBe(false);
@@ -159,6 +165,12 @@ agents:
 			expect((await write('project/output.txt')).isError).not.toBe(true);
 			expect(await Bun.file(join(cwd, 'project/output.txt')).text()).toBe('new text');
 		});
+		for (const id of capabilityTools) {
+			const target = join(cwd, '.space/tools', id);
+			await cp(join(cwd, '.space/tools/normalize-title'), target, { recursive: true });
+			await expect(loadSpace(cwd)).rejects.toThrow(`${id} is reserved by MAS`);
+			await rm(target, { recursive: true });
+		}
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
 	}

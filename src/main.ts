@@ -124,6 +124,7 @@ export class MAS {
 				const manager = agent.id === space.manager;
 				const api = manager || selectedTask ? taskApi() : undefined;
 				if (selectedTask && !api) throw new Error('Active task requires the configured task API');
+				const capabilities = manager ? await api?.capabilities(signal) : undefined;
 				if (api) bridge = openTaskBridge(api, manager, selectedTask, signal,
 					selectedTask && manager && toolsForAgent(space, agent).some(isDelegationTool) ? async ({ agentId, task, route }, stop) => {
 					const info: string[] = [];
@@ -135,7 +136,7 @@ export class MAS {
 								{ chunk() {}, end() {}, info: message => info.push(message) }, snapshot);
 							return { result, info };
 						} catch (error) { return { error: failureMessage(error), info }; }
-					} : undefined);
+					} : undefined, capabilities);
 			}
 			const policy = agent ? await untilAborted(signal, () => loadModelPolicy()) : undefined;
 			const candidates = [
